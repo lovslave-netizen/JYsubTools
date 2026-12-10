@@ -2137,11 +2137,16 @@ class CompareWindow(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        self.videos, self.heads, self.players = [], [], []
+        self.view_mode = 0                  # 0 나란히, 1 왼쪽만, 2 오른쪽만
+        self._audio_saved = None            # 한쪽만 볼 때 나란히 시절의 소리 쪽을 기억
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setHandleWidth(8)     # 가운데 경계선: 끌어서 두 화면 크기 조절
+        self.splitter.setChildrenCollapsible(False)
+        self.videos, self.heads, self.players, self.cols = [], [], [], []
         for i, p in enumerate(self.paths):
-            col = QVBoxLayout()
+            colw = QWidget()
+            col = QVBoxLayout(colw)
+            col.setContentsMargins(0, 0, 0, 0)
             col.setSpacing(4)
             head = QLabel()
             head.setObjectName("head")
@@ -2152,7 +2157,8 @@ class CompareWindow(QWidget):
             v.doubleClicked.connect(self.toggle_fullscreen)
             col.addWidget(head)
             col.addWidget(v, 1)
-            row.addLayout(col, 1)
+            self.splitter.addWidget(colw)
+            self.cols.append(colw)
             self.videos.append(v)
             self.heads.append(head)
             pl = mpv.MPV(wid=str(int(v.winId())), vo="gpu", hwdec=hwdec, keep_open="yes", idle="yes",
@@ -2161,7 +2167,12 @@ class CompareWindow(QWidget):
                          osd_font="Malgun Gothic", osd_font_size=OSD_FONT_SIZE, osd_duration=900)
             pl.mute = (i != self.audio_side)
             self.players.append(pl)
-        lay.addLayout(row, 1)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.handle(1).setToolTip("끌어서 두 화면 크기 조절 · 더블클릭 = 반반으로")
+        self.splitter.handle(1).installEventFilter(self)
+        lay.addWidget(self.splitter, 1)
+        QTimer.singleShot(0, self.split_even)
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
@@ -2186,14 +2197,28 @@ class CompareWindow(QWidget):
         self.btn_swap.setFocusPolicy(Qt.NoFocus)
         self.btn_swap.setToolTip("왼쪽·오른쪽 영상 자리 바꾸기 (S)")
         self.btn_swap.clicked.connect(self.swap_sides)
+        self.mode_btns = []
+        for m, (text, tip) in enumerate((("나란히", "두 화면 나란히 (1)"), ("왼쪽만", "왼쪽 화면만 크게 (2)"),
+                                         ("오른쪽만", "오른쪽 화면만 크게 (3)"))):
+            b = QToolButton()
+            b.setObjectName("mode")
+            b.setText(text)
+            b.setToolTip(tip + " · Tab = 왼쪽만↔오른쪽만")
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(lambda _=False, m=m: self.set_view_mode(m))
+            self.mode_btns.append(b)
         bar.addWidget(self.btn_play)
         bar.addWidget(self.slider, 1)
         bar.addWidget(self.lbl_time)
+        for b in self.mode_btns:
+            bar.addWidget(b)
         bar.addWidget(self.btn_audio)
         bar.addWidget(self.btn_swap)
         lay.addLayout(bar)
         hint = QLabel("Space 재생/멈춤 · ←/→ 5초 (Shift 10초, Ctrl 30초) · , / . 한 프레임 · 휠 확대 · 끌기 화면 이동 · "
-                      "0 확대 원래대로 · A 소리 쪽 · S 좌우 바꾸기 · F/더블클릭 전체 화면 · Esc 닫기")
+                      "0 확대 원래대로 · 1 나란히 · 2 왼쪽만 · 3 오른쪽만 · Tab 왼쪽만↔오른쪽만 · 가운데 경계선 끌기 = 크기 조절 · "
+                      "A 소리 쪽 · S 좌우 바꾸기 · F/더블클릭 전체 화면 · Esc 닫기")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -2207,6 +2232,9 @@ class CompareWindow(QWidget):
             QToolButton:hover { background: #ebe2d0; }
             QToolButton#primary { background: #2f3237; border-color: #2f3237; color: #ffffff; border-radius: 18px; padding: 0; }
             QToolButton#primary:hover { background: #454a52; }
+            QToolButton#mode:checked { background: #2f3237; border-color: #2f3237; color: #ffffff; }
+            QSplitter::handle { background: #e2d8c6; }
+            QSplitter::handle:hover { background: #c9bba3; }
             QSlider::groove:horizontal { height: 4px; background: #e2d8c6; border-radius: 2px; }
             QSlider::sub-page:horizontal { background: #2f3237; border-radius: 2px; }
             QSlider::handle:horizontal { width: 12px; margin: -5px 0; background: #2b2622; border-radius: 6px; }
@@ -2214,6 +2242,7 @@ class CompareWindow(QWidget):
 
         for pl, p in zip(self.players, self.paths):
             pl.play(p)
+        self.mode_btns[0].setChecked(True)
         self._update_heads()
         self.tick = QTimer(self)
         self.tick.setInterval(200)
@@ -2336,6 +2365,10 @@ class CompareWindow(QWidget):
         paused = bool(self._get(0, "pause"))
         self.paths.reverse()
         self.audio_side = 1 - self.audio_side
+        if self.view_mode != 0:                                # 한쪽만 볼 때는 소리를 계속 보이는 쪽에서
+            self.audio_side = self.view_mode - 1
+            if self._audio_saved is not None:
+                self._audio_saved = 1 - self._audio_saved
         for i, (pl, p) in enumerate(zip(self.players, self.paths)):
             pl.mute = (i != self.audio_side)
             pl.pause = True
@@ -2348,6 +2381,49 @@ class CompareWindow(QWidget):
             self.showNormal()
         else:
             self.showFullScreen()
+
+    # ---- 보기 방식 (나란히 / 왼쪽만 / 오른쪽만) ----
+    def split_even(self):
+        """가운데 경계선을 반반 위치로"""
+        total = sum(self.splitter.sizes()) or self.splitter.width()
+        self.splitter.setSizes([total // 2, total - total // 2])
+
+    def set_view_mode(self, mode):
+        """0 나란히, 1 왼쪽만, 2 오른쪽만. 숨긴 쪽도 계속 같은 시각으로 재생된다. 소리는 보이는 쪽에서"""
+        if mode != 0 and self.view_mode == 0:
+            self._audio_saved = self.audio_side
+        self.view_mode = mode
+        for i, c in enumerate(self.cols):
+            c.setVisible(mode == 0 or mode == i + 1)
+        if mode == 0:
+            want = self._audio_saved if self._audio_saved is not None else self.audio_side
+            self._audio_saved = None
+        else:
+            want = mode - 1
+        if want != self.audio_side:
+            self.toggle_audio()
+        for m, b in enumerate(self.mode_btns):
+            b.setChecked(m == mode)
+        if mode != 0:
+            self._resync()                                     # 숨겨 둔 쪽이 늦었을 수 있으니 바로 맞춤
+            names = ("", "왼쪽만", "오른쪽만")
+            try:
+                self.players[mode - 1].show_text(names[mode], "700")
+            except Exception:
+                pass
+
+    def toggle_single_side(self):
+        """Tab: 왼쪽만 ↔ 오른쪽만 (나란히일 때는 왼쪽만부터)"""
+        self.set_view_mode(2 if self.view_mode == 1 else 1)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.splitter.handle(1) and ev.type() == QEvent.MouseButtonDblClick:
+            self.split_even()
+            return True
+        return super().eventFilter(obj, ev)
+
+    def focusNextPrevChild(self, nxt):
+        return False                                           # Tab 을 포커스 이동 대신 화면 바꾸기에 씀
 
     def keyPressEvent(self, ev):
         k, mods = ev.key(), ev.modifiers()
@@ -2372,6 +2448,10 @@ class CompareWindow(QWidget):
             self.toggle_audio()
         elif k == Qt.Key_S:
             self.swap_sides()
+        elif k in (Qt.Key_1, Qt.Key_2, Qt.Key_3):
+            self.set_view_mode((Qt.Key_1, Qt.Key_2, Qt.Key_3).index(k))
+        elif k in (Qt.Key_Tab, Qt.Key_Backtab):
+            self.toggle_single_side()
         elif k == Qt.Key_F:
             self.toggle_fullscreen()
         elif k == Qt.Key_Escape:
