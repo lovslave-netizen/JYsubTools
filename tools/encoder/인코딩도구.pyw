@@ -1275,6 +1275,18 @@ class App(tk.Tk):
                 elif k == "bigger":  # 결과가 원본보다 커서 자동 삭제됨 → 다음 스캔 때도 건너뛰도록 기록
                     it = self.items[m[1]]
                     it["checked"] = False
+                    # 원본 이름 앞에 h265_ 를 붙여 다음 스캔 때 다시 인코딩 대상이 되지 않게 한다
+                    d, n = os.path.split(it["path"])
+                    newp = os.path.join(d, PREFIX + n)
+                    if not n.startswith(PREFIX) and not os.path.exists(newp):
+                        try:
+                            os.rename(it["path"], newp)
+                            it["path"] = newp
+                            ld, ln = os.path.split(it["label"])
+                            it["label"] = os.path.join(ld, PREFIX + ln) if ld else PREFIX + ln
+                            it["status"] = (it["status"] + " · " if it["status"] else "") + "원본 이름에 h265_ 붙임"
+                        except OSError as e:
+                            it["status"] = f"원본 이름 변경 실패: {e}"
                     self._mark_bigger(it, m[2] / it["info"]["size"] * 100 - 100, m[3], m[4], m[5])
                     self.refresh(m[1])
                 elif k == "out":
