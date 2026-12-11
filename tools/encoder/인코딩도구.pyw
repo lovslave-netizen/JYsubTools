@@ -257,6 +257,22 @@ def build_cmd(src, dst, enc, q, preset, info):
     return cmd
 
 
+def find_jyplayer():
+    """설치된 JYPlayer.exe (JY_Player 설치 위치: %LOCALAPPDATA%\\Programs\\JY_Player\\jyplayer). 없으면 None"""
+    p = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "JY_Player", "jyplayer", "JYPlayer.exe")
+    return p if os.path.isfile(p) else None
+
+
+def open_side_by_side(orig, out):
+    """JYPlayer 의 나란히 비교 창 (jyplayer --compare 원본 결과). JYPlayer 가 없으면 두 파일을 따로 연다"""
+    jp = find_jyplayer()
+    if jp:
+        subprocess.Popen([jp, "--compare", orig, out])
+    else:
+        os.startfile(orig)
+        os.startfile(out)
+
+
 def is_hevc(it):
     """목록 항목이 이미 H.265(hevc) 이면 True (다시 H.265 로 인코딩하지 않는다)"""
     return it["info"]["codec"] == "hevc"
@@ -675,6 +691,10 @@ class App(tk.Tk):
         if out.get("path") and os.path.exists(out["path"]):        # 인코딩이 끝난 행: 원본과 결과를 따로 재생해 비교
             m.add_command(label="원본 실행", command=lambda p=it["path"]: os.startfile(p))
             m.add_command(label="인코딩된 것 실행", command=lambda p=out["path"]: os.startfile(p))
+            jp = find_jyplayer()
+            m.add_command(label="JYPlayer 로 나란히 비교" if jp else "JYPlayer 로 나란히 비교 (JYPlayer 가 설치돼 있지 않음)",
+                          state="normal" if jp else "disabled",
+                          command=lambda a=it["path"], b=out["path"]: open_side_by_side(a, b))
             m.add_separator()
         m.add_command(label="선택한 행 체크", command=lambda: self.check_selected(True))
         m.add_command(label="선택한 행 체크 해제", command=lambda: self.check_selected(False))
