@@ -257,22 +257,6 @@ def build_cmd(src, dst, enc, q, preset, info):
     return cmd
 
 
-def find_jyplayer():
-    """설치된 JYPlayer.exe (JY_Player 설치 위치: %LOCALAPPDATA%\\Programs\\JY_Player\\jyplayer). 없으면 None"""
-    p = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "JY_Player", "jyplayer", "JYPlayer.exe")
-    return p if os.path.isfile(p) else None
-
-
-def open_side_by_side(orig, out):
-    """JYPlayer 의 나란히 비교 창 (jyplayer --compare 원본 결과). JYPlayer 가 없으면 두 파일을 따로 연다"""
-    jp = find_jyplayer()
-    if jp:
-        subprocess.Popen([jp, "--compare", orig, out])
-    else:
-        os.startfile(orig)
-        os.startfile(out)
-
-
 def is_hevc(it):
     """목록 항목이 이미 H.265(hevc) 이면 True (다시 H.265 로 인코딩하지 않는다)"""
     return it["info"]["codec"] == "hevc"
@@ -430,10 +414,9 @@ class App(tk.Tk):
         ttk.Button(top, text="전체 선택", command=lambda: self.set_all(True)).pack(side="left")
         ttk.Button(top, text="전체 해제", command=lambda: self.set_all(False)).pack(side="left", padx=4)
         ttk.Button(top, text="H.265 아닌 것만 선택", command=self.select_non_hevc).pack(side="left")
+        ttk.Button(top, text="인코딩 안 한 것 전체 선택", command=self.select_not_encoded).pack(side="left", padx=4)
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=8)
-        ttk.Button(top, text="원본↔결과 비교", command=self.compare).pack(side="left")
         ttk.Button(top, text="줄어든 원본 삭제", command=self.delete_originals).pack(side="left", padx=4)
-        ttk.Button(top, text="커진 결과 삭제", command=self.delete_bigger).pack(side="left")
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Label(top, text="정렬:").pack(side="left")
         self.sort_var = tk.StringVar(value=list(SORTS)[0])
@@ -473,6 +456,11 @@ class App(tk.Tk):
             self.tree.heading(c, text=h, command=lambda c=c: self.sort_by(c))
             self.tree.column(c, width=w, anchor="w" if c in ("name", "status") else "center",
                              stretch=(c == "name"))
+        # 체크한 줄은 한 줄 전체를 음영으로 (왼쪽 체크와 오른쪽 결과를 한눈에 대조). 선택(클릭) 색은 그대로 우선
+        st = ttk.Style()
+        st.map("Treeview", background=[e for e in st.map("Treeview", query_opt="background") if e[:2] != ("!disabled", "!selected")],
+               foreground=[e for e in st.map("Treeview", query_opt="foreground") if e[:2] != ("!disabled", "!selected")])
+        self.tree.tag_configure("checked", background="#d6e8ff")
         sb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
@@ -644,7 +632,8 @@ class App(tk.Tk):
                 else (f"+{ov[0] / ov[1] * 100 - 100:.0f}%" if ov else ""), it["status"])
 
     def refresh(self, iid):
-        self.tree.item(iid, values=self._row_values(self.items[iid]))
+        it = self.items[iid]
+        self.tree.item(iid, values=self._row_values(it), tags=("checked",) if it["checked"] else ())
         self.sched_summary()
 
     def on_click(self, e):
@@ -686,11 +675,6 @@ class App(tk.Tk):
         if out.get("path") and os.path.exists(out["path"]):        # 인코딩이 끝난 행: 원본과 결과를 따로 재생해 비교
             m.add_command(label="원본 실행", command=lambda p=it["path"]: os.startfile(p))
             m.add_command(label="인코딩된 것 실행", command=lambda p=out["path"]: os.startfile(p))
-            m.add_command(label="원본 ↔ 결과 비교 창", command=self.compare)
-            jp = find_jyplayer()
-            m.add_command(label="JYPlayer 로 나란히 비교" if jp else "JYPlayer 로 나란히 비교 (JYPlayer 가 설치돼 있지 않음)",
-                          state="normal" if jp else "disabled",
-                          command=lambda a=it["path"], b=out["path"]: open_side_by_side(a, b))
             m.add_separator()
         m.add_command(label="선택한 행 체크", command=lambda: self.check_selected(True))
         m.add_command(label="선택한 행 체크 해제", command=lambda: self.check_selected(False))
@@ -820,6 +804,14 @@ class App(tk.Tk):
             return
         for iid, it in self.items.items():
             it["checked"] = it["info"]["codec"] != "hevc" and it["status"] == "" and not it.get("bigger")
+            self.refresh(iid)
+
+    def select_not_encoded(self):
+        """아직 인코딩 결과가 없는 항목만 체크 (결과가 있는 것은 해제). H.265 도 결과가 없으면 체크"""
+        if self.encoding:
+            return
+        for iid, it in self.items.items():
+            it["checked"] = not it.get("out")
             self.refresh(iid)
 
     def apply_sort(self):
@@ -1055,48 +1047,7 @@ class App(tk.Tk):
         except OSError:
             pass
 
-    # ---------- 비교 / 원본 삭제 ----------
-    def _pairs(self, only_selected=False):
-        ids = self.tree.selection() if only_selected and self.tree.selection() else self.tree.get_children()
-        return [(iid, self.items[iid]) for iid in ids if self.items[iid].get("out")]
-
-    def compare(self):
-        pairs = self._pairs(True)
-        if not pairs:
-            messagebox.showinfo("비교", "결과 파일이 있는 항목이 없습니다.")
-            return
-        iid, it = pairs[0]
-        o_info = probe(it["out"]["path"]) or {}
-        i = it["info"]
-        w = tk.Toplevel(self)
-        w.title("원본 ↔ 결과 비교")
-        w.geometry("760x300")
-        f = ttk.Frame(w, padding=10)
-        f.pack(fill="both", expand=True)
-        ttk.Label(f, text=it["label"], font=("", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
-        rows = [("", "원본", "결과"),
-                ("코덱", i["codec"], o_info.get("codec", "?")),
-                ("비트레이트", fmt_rate(i["bitrate"]), fmt_rate(o_info.get("bitrate"))),
-                ("해상도", i["res"], o_info.get("res", "?")),
-                ("길이", f"{i['duration']:.1f}초", f"{o_info.get('duration', 0):.1f}초"),
-                ("크기", fmt_size(i["size"]), fmt_size(it["out"]["size"]))]
-        for r, row in enumerate(rows, 1):
-            for c, t in enumerate(row):
-                ttk.Label(f, text=t, font=("", 10, "bold") if r == 1 else None).grid(
-                    row=r, column=c, sticky="w", padx=12, pady=2)
-        diff = 100 - it["out"]["size"] / i["size"] * 100
-        ttk.Label(f, text=(f"{diff:.1f}% 줄었습니다" if diff > 0 else f"{-diff:.1f}% 늘어났습니다"),
-                  font=("", 12, "bold")).grid(row=8, column=0, columnspan=3, pady=10, sticky="w")
-        bf = ttk.Frame(f)
-        bf.grid(row=9, column=0, columnspan=3, sticky="w")
-        ttk.Button(bf, text="원본 재생", command=lambda: os.startfile(it["path"])).pack(side="left")
-        ttk.Button(bf, text="결과 재생", command=lambda: os.startfile(it["out"]["path"])).pack(side="left", padx=6)
-        if find_jyplayer():
-            ttk.Button(bf, text="나란히 비교 (JYPlayer)",
-                       command=lambda: open_side_by_side(it["path"], it["out"]["path"])).pack(side="left", padx=(0, 6))
-        ttk.Button(bf, text="원본 폴더 열기",
-                   command=lambda: subprocess.Popen(["explorer", "/select,", it["path"]])).pack(side="left")
-
+    # ---------- 원본 삭제 ----------
     def _mark_bigger(self, it, pct, enc=None, q=None, pre=None):
         """결과가 원본보다 커졌던 기록을 남긴다 (원본의 크기+수정시각이 같은 동안만 유효)."""
         try:
@@ -1192,31 +1143,6 @@ class App(tk.Tk):
                                           f"품질 {rec['q']}" if rec.get("q") is not None else None,
                                           rec.get("preset")) if x)
         return f"+{rec.get('pct', 0)}% 커짐" + (f" ({opts}, {rec.get('date', '')})" if opts else f" ({rec.get('date', '')})")
-
-    def delete_bigger(self):
-        """결과가 원본보다 크거나 같은 항목의 결과 파일을 휴지통으로 (원본은 그대로)."""
-        cand = [(iid, it) for iid, it in self.items.items()
-                if it.get("out") and it["out"]["size"] >= it["info"]["size"]]
-        if not cand:
-            messagebox.showinfo("커진 결과 삭제", "원본보다 커진 결과 파일이 없습니다.")
-            return
-        extra = sum(it["out"]["size"] - it["info"]["size"] for _, it in cand)
-        if not messagebox.askyesno(
-                "커진 결과 삭제",
-                f"결과가 원본보다 커진 {len(cand)}개의 결과 파일(h265_...)을 완전 삭제합니다 (휴지통 안 거침).\n"
-                f"원본은 그대로 둡니다. (결과가 원본보다 총 {fmt_size(extra)} 더 큼)\n\n진행할까요?"):
-            return
-        fails = 0
-        for iid, it in cand:
-            if delete_file(it["out"]["path"]):
-                pct = it["out"]["size"] / it["info"]["size"] * 100 - 100
-                it.pop("out")
-                it["status"] = "커져서 삭제됨"
-                self._mark_bigger(it, pct)
-                self.refresh(iid)
-            else:
-                fails += 1
-        self.msg.config(text=f"커진 결과 {len(cand) - fails}개 삭제" + (f" (실패 {fails})" if fails else ""))
 
     def delete_originals(self):
         """줄어든 결과가 있는 원본 중 체크된 것을 휴지통으로. 길이가 다르면 안전상 제외.
