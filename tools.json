@@ -1,5 +1,5 @@
 {
-  "version": "0.2.21",
+  "version": "0.2.22",
   "packages": [
     {
       "id": "jyplayer",
@@ -35,10 +35,10 @@
     },
     "libmpv": {
       "label": "libmpv (mpv 재생 엔진)",
-      "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261004/mpv-dev-x86_64-20261004-git-413ff0b1cd.7z",
-      "file": "mpv-dev-x86_64-20261004-git-413ff0b1cd.7z",
-      "sha256": "445fc72a8aa10980504355a5d99c9a0a128c2fa177e029996fb312d9d3193d45",
-      "version": "0.2.20",
+      "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z",
+      "file": "mpv-dev-x86_64-20261210-git-afd386480c.7z",
+      "sha256": "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5",
+      "version": "20261210",
       "pick": [
         "libmpv-2.dll"
       ]
