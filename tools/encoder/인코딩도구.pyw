@@ -195,6 +195,18 @@ SORTS = {
 }
 AFTER = ("아무것도 안 함", "시스템 종료")
 PRESETS = ("slow", "medium", "fast")
+# 해상도 = 짧은 변 기준 (가로/세로 영상 모두 방향과 비율 유지). 원본보다 큰 값으로는 올리지 않음
+RES_SHORT = {"원본": 0, "4K": 2160, "QHD": 1440, "FHD": 1080, "HD": 720, "SD": 480}
+RES_OPTIONS = tuple(RES_SHORT)
+
+
+def fit_short(w, h, short):
+    """(w, h) 를 짧은 변 = short 로 줄인 크기. 이미 작거나 short 가 0이면 그대로. 비율 유지, 짝수 픽셀."""
+    if not short or w <= 0 or h <= 0 or min(w, h) <= short:
+        return w, h
+    if w >= h:  # 가로 영상: 높이를 줄임
+        return (int(round(w * short / h)) // 2) * 2, short
+    return short, (int(round(h * short / w)) // 2) * 2  # 세로 영상: 너비를 줄임
 AMF_QUALITY = {"slow": "quality", "medium": "balanced", "fast": "speed"}
 AV1_CPU_USED = {"slow": "4", "medium": "6", "fast": "8"}  # libaom 속도 (0=가장 느림/고화질, 8=빠름)
 
@@ -244,7 +256,7 @@ def out_view(it):
     return None
 
 
-def build_cmd(src, dst, enc, q, preset, info):
+def build_cmd(src, dst, enc, q, preset, info, hmax=0):
     ext = os.path.splitext(dst)[1].lower()
     cmd = [FFMPEG, "-hide_banner", "-nostats", "-y", "-progress", "pipe:1", "-i", src]
     if ext == ".mkv":
@@ -252,6 +264,13 @@ def build_cmd(src, dst, enc, q, preset, info):
     else:  # mp4 등: 영상/오디오/자막(mov_text)만
         cmd += ["-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-c:a", "copy", "-c:s", "mov_text"]
     cmd += ["-map_metadata", "0"]
+    try:
+        sw, sh = (int(x) for x in info["res"].split("x"))
+    except (ValueError, KeyError):
+        sw = sh = 0
+    tw, th = fit_short(sw, sh, hmax)
+    if (tw, th) != (sw, sh):  # 해상도 조절 (비율·방향 유지)
+        cmd += ["-vf", f"scale={tw}:{th}"]
     cmd += enc_args(enc, q, preset, info["tenbit"])
     cmd += tag_args(enc) + [dst]
     return cmd
@@ -298,7 +317,7 @@ def enc_args(enc, q, preset, ten):
             "-pix_fmt", "p010le" if ten else "nv12"]
 
 
-def build_merge_cmd(items, dst, enc, q, preset):
+def build_merge_cmd(items, dst, enc, q, preset, hmax=0):
     """items = [(경로, info), ...] 를 순서대로 이어 붙이면서 H.265 로 인코딩 (concat 필터 - 해상도/코덱이 달라도 됨).
     해상도는 첫 영상 기준(다르면 비율 유지 + 검은 여백), 음성이 없는 영상은 무음으로 채우고, 자막/챕터는 버린다."""
     cmd = [FFMPEG, "-hide_banner", "-nostats", "-y", "-progress", "pipe:1"]
@@ -321,6 +340,10 @@ def build_merge_cmd(items, dst, enc, q, preset):
     except ValueError:
         w = h = 0
         same_res = True
+    tw, th = fit_short(w, h, hmax)  # 해상도 조절: 기준 크기를 줄이고, 모든 조각을 그 크기에 맞춤
+    if (tw, th) != (w, h):
+        w, h = tw, th
+        same_res = False
     any_audio = any(i.get("audio", True) for _, i in items)
     parts, labels = [], ""
     for n, (_, info) in enumerate(items):
@@ -439,6 +462,11 @@ class App(tk.Tk):
         cb = ttk.Combobox(top, textvariable=self.sort_var, values=list(SORTS), width=16, state="readonly")
         cb.pack(side="left", padx=4)
         cb.bind("<<ComboboxSelected>>", lambda e: self.apply_sort())
+        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Label(top, text="완료 후:").pack(side="left")
+        self.after_done = tk.StringVar(value=AFTER[0])  # 안전상 설정 저장 안 함
+        ttk.Combobox(top, textvariable=self.after_done, values=AFTER, width=10,
+                     state="readonly").pack(side="left", padx=4)
 
         opt = ttk.LabelFrame(self, text="인코딩 설정", padding=6)
         opt.pack(fill="x", padx=6)
@@ -451,6 +479,10 @@ class App(tk.Tk):
         self.qual = tk.IntVar(value=23)
         ttk.Combobox(opt, textvariable=self.qual, values=list(range(16, 35)), width=4,
                      state="readonly").pack(side="left", padx=6)
+        ttk.Label(opt, text="해상도:").pack(side="left", padx=(12, 0))
+        self.res = tk.StringVar(value=RES_OPTIONS[0])
+        ttk.Combobox(opt, textvariable=self.res, values=list(RES_OPTIONS), width=7,
+                     state="readonly").pack(side="left", padx=6)
         ttk.Label(opt, text="속도 프리셋:").pack(side="left", padx=(12, 0))
         self.preset = tk.StringVar(value="medium")
         ttk.Combobox(opt, textvariable=self.preset, values=PRESETS, width=8,
@@ -459,10 +491,6 @@ class App(tk.Tk):
         self.auto_del = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="원본보다 커지면 결과 자동 삭제", variable=self.auto_del).pack(
             side="left", padx=(12, 0))
-        ttk.Label(opt, text="완료 후:").pack(side="left", padx=(12, 0))
-        self.after_done = tk.StringVar(value=AFTER[0])  # 안전상 설정 저장 안 함
-        ttk.Combobox(opt, textvariable=self.after_done, values=AFTER, width=10,
-                     state="readonly").pack(side="left", padx=6)
 
         cols = ("sel", "merge", "name", "mtime", "codec", "bitrate", "res", "size", "outsize", "ratio", "status")
         heads = ("선택", "합치기", "파일 (폴더)", "수정한 날짜", "코덱", "비트레이트", "해상도", "원본 크기", "결과 크기", "감소율", "상태")
@@ -558,6 +586,8 @@ class App(tk.Tk):
             if s.get("enc") in ENCODERS:
                 self.enc.set(s["enc"])
             self.qual.set(int(s.get("q", ENCODERS[self.enc.get()][1])))
+            if s.get("res") in RES_SHORT:
+                self.res.set(s["res"])
             if s.get("preset") in PRESETS:
                 self.preset.set(s["preset"])
         except Exception:
@@ -566,7 +596,8 @@ class App(tk.Tk):
     def _save_settings(self):
         try:
             with open(SETTINGS, "w", encoding="utf-8") as f:
-                json.dump({"enc": self.enc.get(), "q": self.qual.get(), "preset": self.preset.get(),
+                json.dump({"enc": self.enc.get(), "q": self.qual.get(), "res": self.res.get(),
+                           "preset": self.preset.get(),
                            "speed": self.speed, "bigger": self.bigger, "merges": self.merges,
                            "auto_del": self.auto_del.get()}, f)
         except Exception:
@@ -952,14 +983,15 @@ class App(tk.Tk):
         self.btn_stop.config(state="normal")
         self.btn_rm_pending.config(state="normal")
         enc, qv, pre = self.enc.get(), self.qual.get(), self.preset.get()
-        threading.Thread(target=self._worker, args=(enc, qv, pre, self.auto_del.get()), daemon=True).start()
+        hmax = RES_SHORT.get(self.res.get(), 0)
+        threading.Thread(target=self._worker, args=(enc, qv, pre, self.auto_del.get(), hmax), daemon=True).start()
 
     def stop(self):
         self.stop_flag = True
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
 
-    def _worker(self, enc, qv, pre, auto_del):
+    def _worker(self, enc, qv, pre, auto_del, hmax=0):
         n = 0
         ok = 0
         while True:
@@ -994,9 +1026,9 @@ class App(tk.Tk):
                 continue
             part = dst + ".part" + os.path.splitext(dst)[1]
             if merge:
-                cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre)
+                cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
             else:
-                cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0])
+                cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0], hmax)
             tail = []
             t0 = time.time()
             try:
