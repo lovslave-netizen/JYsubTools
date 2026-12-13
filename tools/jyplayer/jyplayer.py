@@ -1177,21 +1177,23 @@ class MainWindow(QMainWindow):
             self.add_to_playlist(dlg.chosen_paths())
 
     def drop_to_playlist(self, urls):
-        """끌어다 놓은 항목을 재생목록에 넣는 규칙.
-        - 파일 1개: 그 파일이 있는 폴더의 동영상 (하위 폴더는 빼고, 같은 폴더 파일만)
-        - 파일 여러 개 / 폴더: 끌어온 것만 (폴더는 그 안 하위 폴더까지)"""
-        if len(urls) == 1 and os.path.isfile(urls[0]):
-            path = os.path.abspath(urls[0])
-            folder = os.path.dirname(path)
-            if os.path.splitext(path)[1].lower() not in VIDEO_EXTS:
-                self.flash("동영상 파일이 아닙니다", error=True)
-                return
-            names = sorted(os.listdir(folder), key=natural_key)
-            same = [os.path.join(folder, n) for n in names
-                    if os.path.splitext(n)[1].lower() in VIDEO_EXTS and os.path.isfile(os.path.join(folder, n))]
-            self.add_to_playlist(same, start=path)
-        else:
-            self.add_to_playlist(urls)
+        """끌어다 놓은 항목을 재생목록에 넣는 규칙 (끌어온 것만, 주변 파일은 넣지 않음).
+        - 파일: 그 파일만
+        - 폴더: 그 안 하위 폴더까지 전부 (add_to_playlist 안의 _scan_videos 가 재귀로 읽음)"""
+        self.add_to_playlist(urls)
+
+    def drop_to_screen(self, urls):
+        """영상 화면에 끌어다 놓은 항목: 기존 재생목록을 지우고, 끌어온 것으로 새로 채운 뒤 첫 번째 동영상을 바로 재생한다.
+        폴더 1개는 호출하는 쪽(dropEvent)에서 기존처럼 그 폴더로 재생목록을 연다."""
+        found = []
+        for u in urls:
+            for v in self._scan_videos(os.path.abspath(u)):
+                if v not in found:
+                    found.append(v)
+        if not found:
+            self.flash("동영상 파일이 아닙니다", error=True)
+            return
+        self._set_playlist(found, start=found[0])
 
     def add_to_playlist(self, paths, start=None):
         """추가 버튼으로 고른 항목이나 drop_to_playlist 가 고른 경로들을 재생목록 끝에 붙인다.
@@ -2057,7 +2059,7 @@ class MainWindow(QMainWindow):
         if len(urls) == 1 and os.path.isdir(urls[0]):
             self.open_path(urls[0])  # 폴더 1개를 끌어다 놓으면 지금까지처럼 그 폴더로 재생목록을 연다
         elif urls:
-            self.drop_to_playlist(urls)
+            self.drop_to_screen(urls)
 
     def closeEvent(self, ev):
         self.exit_fullscreen()

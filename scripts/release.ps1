@@ -18,7 +18,8 @@ function G {
 $f = "tools.json"
 $u = New-Object System.Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText((Resolve-Path $f), $u)
-$t = [regex]::Replace($t, '"version":\s*"[^"]*"', "`"version`": `"$Version`"", 1)
+$re = New-Object System.Text.RegularExpressions.Regex '"version":\s*"[^"]*"'
+$t = $re.Replace($t, "`"version`": `"$Version`"", 1)   # 인스턴스 Replace 의 세 번째 인자 = 바꿀 횟수 (맨 위 버전 하나만)
 [IO.File]::WriteAllText((Resolve-Path $f), $t, $u)
 
 G add -A
