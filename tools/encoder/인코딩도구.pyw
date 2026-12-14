@@ -193,7 +193,67 @@ SORTS = {
     "크기 큰순": (lambda it: it["info"]["size"], True),
     "감소율 큰순": (lambda it: (1 - out_view(it)[0] / out_view(it)[1]) if out_view(it) else -9, True),
 }
-AFTER = ("아무것도 안 함", "시스템 종료")
+AFTER = ("아무것도 안 함", "시스템 종료", "종료 예약 (날짜·시각)")
+# 예약 동작: 인코딩 시작 / 일시정지 / 재개 / 전원 옵션 변경(뒤에 전원 옵션 이름이 붙음)
+ACT_START, ACT_PAUSE, ACT_RESUME, ACT_POWER = "인코딩 시작", "일시정지", "재개", "전원 옵션: "
+FALLBACK_PLANS = (("2d089f6d-7dc4-4c53-978a-ed487e2596fa", "70%"),
+                  ("381b4222-f694-41f0-9685-ff5bb260df2e", "균형 조정"),
+                  ("7554aa1e-585a-48b7-b063-92c6d4535797", "조용한 인코딩"),
+                  ("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "고성능"),
+                  ("a1841308-3541-4fab-bc81-f71556f20b4a", "절전"))
+
+
+def power_plans():
+    """이 PC 의 전원 옵션 목록 [(GUID, 이름)]. 못 읽으면 기본 5개."""
+    try:
+        out = subprocess.run(["powercfg", "/list"], capture_output=True, creationflags=NOWIN, timeout=10).stdout
+        txt = out.decode("mbcs", "replace")
+        plans = re.findall(r"([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s+\((.+?)\)", txt)
+        if plans:
+            return plans
+    except Exception:
+        pass
+    return list(FALLBACK_PLANS)
+
+
+def set_power_plan(guid):
+    subprocess.Popen(["powercfg", "/setactive", guid], creationflags=NOWIN)
+
+
+def default_shutdown_time(now=None):
+    """종료 예약 기본값: 새벽 0~6시 사이면 그날 8:30, 그 밖에는(저녁 포함) 다음날 8:30."""
+    now = now or datetime.datetime.now()
+    t = now.replace(hour=8, minute=30, second=0, microsecond=0)
+    return t if now.hour < 6 else t + datetime.timedelta(days=1)
+
+
+def suspend_proc(proc, on):
+    """ffmpeg 프로세스 일시정지/재개 (Windows NtSuspendProcess / NtResumeProcess)."""
+    try:
+        import ctypes
+        fn = ctypes.windll.ntdll.NtSuspendProcess if on else ctypes.windll.ntdll.NtResumeProcess
+        fn(ctypes.c_void_p(int(proc._handle)))
+    except Exception:
+        pass
+
+
+def parse_rel(text):
+    """'2:30' → 9000초, '90'(분) → 5400초. 못 읽으면 None."""
+    text = text.strip().replace("：", ":")
+    m = re.fullmatch(r"(\d+):(\d{1,2})", text)
+    if m:
+        return int(m[1]) * 3600 + int(m[2]) * 60
+    if re.fullmatch(r"\d+", text):
+        return int(text) * 60
+    return None
+
+
+def fmt_rel(sec):
+    sec = int(sec)
+    h, m = sec // 3600, sec % 3600 // 60
+    return " ".join(p for p in ((f"{h}시간" if h else ""), (f"{m}분" if m or not h else "")) if p)
+
+
 PRESETS = ("slow", "medium", "fast")
 # 해상도 = 짧은 변 기준 (가로/세로 영상 모두 방향과 비율 유지). 원본보다 큰 값으로는 올리지 않음
 RES_SHORT = {"원본": 0, "4K": 2160, "QHD": 1440, "FHD": 1080, "HD": 720, "SD": 480}
@@ -427,7 +487,17 @@ class App(tk.Tk):
         self.geometry("1320x680")
         self.items = {}            # iid -> dict(path, info, checked, status)
         self.q = queue.Queue()     # 워커 -> UI 메시지
-        self.proc = None
+        self.procs = set()         # 지금 돌아가는 ffmpeg 프로세스들 (동시 작업 때문에 여러 개)
+        self.plock = threading.Lock()
+        self.paused = False
+        self.pause_since = 0.0
+        self.pause_acc = 0.0       # 지금까지 일시정지로 쉰 총 시간(초) - 속도 측정에서 뺌
+        self.n_started = self.n_finished = self.n_ok = 0
+        self.workers = 0
+        self.job_pct = {}          # 작업별 진행률 (전체 진행 막대 계산용)
+        self.sched = []            # 예약 목록 [{rel, at, act, done}]
+        self.shutdown_at = None    # 종료 예약 시각 (datetime) - OS 에 shutdown -s -t 로 걸어 둠
+        self.run_par = 1
         self.stop_flag = False
         self.busy = False          # 스캔 중
         self.encoding = False      # 인코딩 중 (이때도 파일 추가/대기 항목 삭제 가능)
@@ -440,6 +510,7 @@ class App(tk.Tk):
         self._ui()
         self._load_settings()
         self.after(100, self._pump)
+        self.after(1000, self._sched_tick)
 
     # ---------- UI ----------
     def _ui(self):
@@ -465,8 +536,10 @@ class App(tk.Tk):
         ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Label(top, text="완료 후:").pack(side="left")
         self.after_done = tk.StringVar(value=AFTER[0])  # 안전상 설정 저장 안 함
-        ttk.Combobox(top, textvariable=self.after_done, values=AFTER, width=10,
-                     state="readonly").pack(side="left", padx=4)
+        cb2 = ttk.Combobox(top, textvariable=self.after_done, values=AFTER, width=18, state="readonly")
+        cb2.pack(side="left", padx=4)
+        cb2.bind("<<ComboboxSelected>>", self.on_after)
+        ttk.Button(top, text="예약…", command=self.open_schedule).pack(side="left", padx=(4, 0))
 
         opt = ttk.LabelFrame(self, text="인코딩 설정", padding=6)
         opt.pack(fill="x", padx=6)
@@ -483,6 +556,10 @@ class App(tk.Tk):
         self.res = tk.StringVar(value=RES_OPTIONS[0])
         ttk.Combobox(opt, textvariable=self.res, values=list(RES_OPTIONS), width=7,
                      state="readonly").pack(side="left", padx=6)
+        ttk.Label(opt, text="동시 작업:").pack(side="left", padx=(12, 0))
+        self.par = tk.IntVar(value=1)
+        ttk.Combobox(opt, textvariable=self.par, values=(1, 2), width=3, state="readonly").pack(side="left", padx=6)
+        self.par.trace_add("write", lambda *a: self.sched_summary())
         ttk.Label(opt, text="속도 프리셋:").pack(side="left", padx=(12, 0))
         self.preset = tk.StringVar(value="medium")
         ttk.Combobox(opt, textvariable=self.preset, values=PRESETS, width=8,
@@ -526,8 +603,12 @@ class App(tk.Tk):
         row.pack(fill="x", pady=(4, 0))
         self.msg = ttk.Label(row, text="폴더를 스캔하거나 파일을 추가하세요.")
         self.msg.pack(side="left")
+        self.sdlbl = ttk.Label(row, text="", foreground="#b00020")
+        self.sdlbl.pack(side="left", padx=16)
         self.btn_stop = ttk.Button(row, text="중지", command=self.stop, state="disabled")
         self.btn_stop.pack(side="right")
+        self.btn_pause = ttk.Button(row, text="일시정지", command=self.toggle_pause, state="disabled")
+        self.btn_pause.pack(side="right", padx=6)
         self.btn_rm_pending = ttk.Button(row, text="대기 항목 모두 제거", command=self.remove_pending,
                                          state="disabled")
         self.btn_rm_pending.pack(side="right", padx=6)
@@ -539,7 +620,8 @@ class App(tk.Tk):
 
     # ---------- 예상 시간 ----------
     def _speed_key(self):
-        return f"{self.enc.get()}|{self.preset.get()}"
+        # 동시 2개일 때는 파일 하나당 속도가 따로 측정됨 (서로 나눠 쓰므로)
+        return f"{self.enc.get()}|{self.preset.get()}" + ("|x2" if self.par.get() == 2 else "")
 
     def sched_summary(self):
         if not self._sum_pending:
@@ -560,7 +642,7 @@ class App(tk.Tk):
         text = f"선택 {len(sel)}개  |  전체 재생시간 {fmt_dur(dur)}"
         sp = self.speed.get(self._speed_key())
         if sp:
-            secs = work / sp
+            secs = work / (sp * (2 if self.par.get() == 2 else 1))
             end = datetime.datetime.now() + datetime.timedelta(seconds=secs)
             wd = "월화수목금토일"[end.weekday()]
             ampm = "오전" if end.hour < 12 else "오후"
@@ -590,6 +672,8 @@ class App(tk.Tk):
                 self.res.set(s["res"])
             if s.get("preset") in PRESETS:
                 self.preset.set(s["preset"])
+            if s.get("par") in (1, 2):
+                self.par.set(s["par"])
         except Exception:
             self.on_enc()
 
@@ -597,7 +681,7 @@ class App(tk.Tk):
         try:
             with open(SETTINGS, "w", encoding="utf-8") as f:
                 json.dump({"enc": self.enc.get(), "q": self.qual.get(), "res": self.res.get(),
-                           "preset": self.preset.get(),
+                           "preset": self.preset.get(), "par": self.par.get(),
                            "speed": self.speed, "bigger": self.bigger, "merges": self.merges,
                            "auto_del": self.auto_del.get()}, f)
         except Exception:
@@ -897,14 +981,20 @@ class App(tk.Tk):
         ext = ext if ext.lower() in (".mp4", ".mkv") else ".mkv"
         return os.path.join(d, f"{PREFIX}합침_{base}_외{len(its) - 1}개{ext}")
 
-    def start(self):
+    def start(self, auto=False):
+        """auto=True: 예약으로 시작할 때. 확인 창 없이 진행 (예전에 커졌던 파일만 뺌)."""
         if self.busy or self.encoding:
             return
         todo = [iid for iid in self.tree.get_children() if self.items[iid]["checked"]]
+        if auto:
+            todo = [i for i in todo if not self.items[i].get("bigger")]
         if not todo:
-            messagebox.showinfo("인코딩", "선택된 파일이 없습니다.")
+            if auto:
+                self.msg.config(text="예약 시작: 선택된 파일이 없어 시작하지 못했습니다")
+            else:
+                messagebox.showinfo("인코딩", "선택된 파일이 없습니다.")
             return
-        done = [iid for iid in todo if is_hevc(self.items[iid])]     # 이미 H.265 인 파일: 직접 체크했을 때만 확인
+        done = [] if auto else [iid for iid in todo if is_hevc(self.items[iid])]     # 이미 H.265 인 파일: 직접 체크했을 때만 확인
         if done:
             names = "\n".join(f"· {self.items[i]['label']}" for i in done[:8])
             more = f"\n… 외 {len(done) - 8}개" if len(done) > 8 else ""
@@ -916,7 +1006,7 @@ class App(tk.Tk):
                 todo = [i for i in todo if i not in done]
                 if not todo:
                     return
-        warn = [iid for iid in todo if self.items[iid].get("bigger")]
+        warn = [] if auto else [iid for iid in todo if self.items[iid].get("bigger")]
         if warn:  # 예전에 인코딩했더니 원본보다 커졌던 파일이 체크돼 있으면 알려 준다
             lines = "\n".join(f"· {self.items[i]['label']}  —  {self._bigger_text(self.items[i]['bigger'])}"
                               for i in warn[:8])
@@ -941,7 +1031,17 @@ class App(tk.Tk):
             if g:
                 groups.setdefault(g, []).append(i)
         groups = {g: ids for g, ids in groups.items() if len(ids) >= 2}
-        if groups:
+        if groups and auto:
+            jobs, placed = [], set()
+            for i in todo:
+                g = self.items[i].get("merge") or 0
+                if g in groups:
+                    if g not in placed:
+                        jobs.append(groups[g])
+                        placed.add(g)
+                else:
+                    jobs.append([i])
+        elif groups:
             blocks = []
             for g, ids in sorted(groups.items()):
                 its = [self.items[i] for i in ids]
@@ -981,116 +1081,178 @@ class App(tk.Tk):
                 self.refresh(i)
         self.btn_go.config(state="disabled")
         self.btn_stop.config(state="normal")
+        self.btn_pause.config(state="normal", text="일시정지")
         self.btn_rm_pending.config(state="normal")
         enc, qv, pre = self.enc.get(), self.qual.get(), self.preset.get()
         hmax = RES_SHORT.get(self.res.get(), 0)
-        threading.Thread(target=self._worker, args=(enc, qv, pre, self.auto_del.get(), hmax), daemon=True).start()
+        nw = max(1, min(2, self.par.get(), len(jobs)))
+        self.paused = False
+        self.run_par = self.par.get()
+        self.n_started = self.n_finished = self.n_ok = 0
+        self.job_pct = {}
+        self.cur_job = []
+        self.workers = nw
+        for _ in range(nw):
+            threading.Thread(target=self._worker, args=(enc, qv, pre, self.auto_del.get(), hmax), daemon=True).start()
 
     def stop(self):
         self.stop_flag = True
-        if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+        if self.paused:  # 멈춘 상태로는 kill 도 안 먹히는 경우가 있어 먼저 깨움
+            self._set_pause(False)
+        with self.plock:
+            for p in list(self.procs):
+                if p.poll() is None:
+                    p.kill()
+
+    # ---------- 일시정지 ----------
+    def toggle_pause(self):
+        if self.encoding:
+            self._set_pause(not self.paused)
+
+    def _set_pause(self, on):
+        if on == self.paused:
+            return
+        with self.plock:
+            self.paused = on
+            for p in list(self.procs):
+                if p.poll() is None:
+                    suspend_proc(p, on)
+        if on:
+            self.pause_since = time.time()
+        else:
+            self.pause_acc += time.time() - self.pause_since
+        self.btn_pause.config(text="재개" if on else "일시정지")
+        self.msg.config(text="일시정지됨 (재개를 누르거나 예약된 시각에 이어 갑니다)" if on else "재개")
 
     def _worker(self, enc, qv, pre, auto_del, hmax=0):
-        n = 0
-        ok = 0
         while True:
+            while self.paused and not self.stop_flag:  # 일시정지 중에는 새 작업을 시작하지 않음
+                time.sleep(0.3)
             with self.qlock:
                 if self.stop_flag or not self.queue:
-                    self.worker_alive = False
                     break
                 iids = self.queue.pop(0)
-                total = n + 1 + len(self.queue)
-            n += 1
-            self.cur_job = iids
-            its = [self.items[i] for i in iids]
-            merge = len(iids) > 1
-            infos = [it["info"] for it in its]
-            duration = sum(i["duration"] for i in infos)
-            orig_size = sum(i["size"] for i in infos)
-
-            def status(text):
-                for i in iids:
-                    self.q.put(("status", i, text))
-
-            if merge:
-                dst = self.merge_path(its)
-                name = f"합치기 {len(its)}개 → {os.path.basename(dst)}"
-            else:
-                dst = self.out_path(its[0]["path"])
-                name = os.path.basename(its[0]["path"])
-            status("합치는 중 0%" if merge else "인코딩 중 0%")
-            self.q.put(("msg", f"[{n}/{total}] {name}"))
-            if os.path.exists(dst):
-                status("건너뜀 (결과 파일 있음)")
-                continue
-            part = dst + ".part" + os.path.splitext(dst)[1]
-            if merge:
-                cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
-            else:
-                cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0], hmax)
-            tail = []
-            t0 = time.time()
-            try:
-                self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                             creationflags=NOWIN)
-                for raw in self.proc.stdout:
-                    line = raw.decode("utf-8", "replace").strip()
-                    if line.startswith("out_time_us=") and duration:
-                        try:
-                            pct = min(99, int(line[12:]) / 1e6 / duration * 100)
-                        except ValueError:
-                            continue
-                        total = n + len(self.queue)  # 인코딩 중 추가/제거된 만큼 전체 개수가 바뀜
-                        self.q.put(("prog", iids, pct, (n - 1 + pct / 100) / total * 100, merge))
-                    elif "=" not in line or line.startswith(("Error", "[")):
-                        tail.append(line)
-                        tail = tail[-15:]
-                rc = self.proc.wait()
-            except Exception as e:
-                rc, tail = -1, [str(e)]
+                self.n_started += 1
+                n = self.n_started
+                total = n + len(self.queue)
+                self.cur_job = self.cur_job + iids
+            ok = self._do_job(iids, n, total, enc, qv, pre, auto_del, hmax)
+            with self.qlock:
+                self.cur_job = [i for i in self.cur_job if i not in iids]
+                self.job_pct.pop(iids[0], None)
+                self.n_finished += 1
+                self.n_ok += 1 if ok else 0
             if self.stop_flag:
-                self._rm(part)
-                status("중지됨")
                 break
-            if rc == 0 and os.path.exists(part):
-                os.replace(part, dst)
-                try:
-                    copy_times(its[0]["path"], dst)
-                except Exception:
-                    pass
-                el = time.time() - t0
-                if el > 3 and duration:  # 너무 짧은 파일은 오차가 커서 제외
-                    self.q.put(("speed", f"{enc}|{pre}",
-                                sum(i["duration"] * pixels(i["res"]) for i in infos) / el))
-                new = os.path.getsize(dst)
-                if new >= orig_size:  # 원본보다 커지면 인코딩 의미가 없음
-                    pct = new / orig_size * 100 - 100
-                    if auto_del and delete_file(dst):
-                        if not merge:
-                            self.q.put(("bigger", iids[0], new, enc, qv, pre))
-                        status(f"커져서 삭제됨 (+{pct:.0f}%)")
-                        continue
-                    if not merge:
-                        self.q.put(("out", iids[0], dst))
-                    status(f"커짐 (+{pct:.0f}%) 결과 삭제 권장")
-                    ok += 1
-                    continue
-                if merge:
-                    self.q.put(("mout", iids, dst, new, orig_size, duration))
-                    status(f"합침 완료 (-{100 - new / orig_size * 100:.0f}%)")
-                else:
-                    self.q.put(("out", iids[0], dst))
-                    status("완료")
-                ok += 1
-            else:
-                self._rm(part)
-                status("실패")
-                self.q.put(("log", name, "\n".join(tail)))
         with self.qlock:
-            self.worker_alive = False
-        self.cur_job = []
-        self.q.put(("done", ok, n))
+            self.workers -= 1
+            last = self.workers == 0
+            if last:
+                self.worker_alive = False
+        if last:
+            self.cur_job = []
+            self.q.put(("done", self.n_ok, self.n_started))
+
+    def _do_job(self, iids, n, total, enc, qv, pre, auto_del, hmax=0):
+        """작업 하나(파일 1개 또는 합치기 묶음)를 인코딩. 성공(결과 유지)하면 True."""
+        its = [self.items[i] for i in iids]
+        merge = len(iids) > 1
+        infos = [it["info"] for it in its]
+        duration = sum(i["duration"] for i in infos)
+        orig_size = sum(i["size"] for i in infos)
+
+        def status(text):
+            for i in iids:
+                self.q.put(("status", i, text))
+
+        if merge:
+            dst = self.merge_path(its)
+            name = f"합치기 {len(its)}개 → {os.path.basename(dst)}"
+        else:
+            dst = self.out_path(its[0]["path"])
+            name = os.path.basename(its[0]["path"])
+        status("합치는 중 0%" if merge else "인코딩 중 0%")
+        self.q.put(("msg", f"[{n}/{total}] {name}"))
+        if os.path.exists(dst):
+            status("건너뜀 (결과 파일 있음)")
+            return False
+        part = dst + ".part" + os.path.splitext(dst)[1]
+        if merge:
+            cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
+        else:
+            cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0], hmax)
+        tail = []
+        ok = False
+        proc = None
+        t0 = time.time()
+        pause0 = self.pause_acc
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    creationflags=NOWIN)
+            with self.plock:
+                self.procs.add(proc)
+                if self.paused:  # 일시정지 중에 막 시작한 것도 바로 멈춤
+                    suspend_proc(proc, True)
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("out_time_us=") and duration:
+                    try:
+                        pct = min(99, int(line[12:]) / 1e6 / duration * 100)
+                    except ValueError:
+                        continue
+                    with self.qlock:  # 인코딩 중 추가/제거된 만큼 전체 개수가 바뀜
+                        self.job_pct[iids[0]] = pct
+                        cnt = self.n_finished + len(self.job_pct) + len(self.queue)
+                        allp = (self.n_finished + sum(self.job_pct.values()) / 100) / max(1, cnt) * 100
+                    self.q.put(("prog", iids, pct, allp, merge))
+                elif "=" not in line or line.startswith(("Error", "[")):
+                    tail.append(line)
+                    tail = tail[-15:]
+            rc = proc.wait()
+        except Exception as e:
+            rc, tail = -1, [str(e)]
+        finally:
+            if proc is not None:
+                with self.plock:
+                    self.procs.discard(proc)
+        if self.stop_flag:
+            self._rm(part)
+            status("중지됨")
+            return False
+        if rc == 0 and os.path.exists(part):
+            os.replace(part, dst)
+            try:
+                copy_times(its[0]["path"], dst)
+            except Exception:
+                pass
+            el = time.time() - t0 - (self.pause_acc - pause0)  # 일시정지로 쉰 시간은 뺌
+            if el > 3 and duration:  # 너무 짧은 파일은 오차가 커서 제외
+                self.q.put(("speed", f"{enc}|{pre}" + ("|x2" if self.run_par == 2 else ""),
+                            sum(i["duration"] * pixels(i["res"]) for i in infos) / el))
+            new = os.path.getsize(dst)
+            if new >= orig_size:  # 원본보다 커지면 인코딩 의미가 없음
+                pct = new / orig_size * 100 - 100
+                if auto_del and delete_file(dst):
+                    if not merge:
+                        self.q.put(("bigger", iids[0], new, enc, qv, pre))
+                    status(f"커져서 삭제됨 (+{pct:.0f}%)")
+                    return False
+                if not merge:
+                    self.q.put(("out", iids[0], dst))
+                status(f"커짐 (+{pct:.0f}%) 결과 삭제 권장")
+                return True
+            if merge:
+                self.q.put(("mout", iids, dst, new, orig_size, duration))
+                status(f"합침 완료 (-{100 - new / orig_size * 100:.0f}%)")
+            else:
+                self.q.put(("out", iids[0], dst))
+                status("완료")
+            ok = True
+        else:
+            self._rm(part)
+            status("실패")
+            self.q.put(("log", name, "\n".join(tail)))
+        return ok
 
     @staticmethod
     def _rm(p):
@@ -1259,6 +1421,193 @@ class App(tk.Tk):
         self.msg.config(text=f"원본 {len(cand) - fails}개 삭제, {fmt_size(saved)} 확보"
                              + (f" (실패 {fails})" if fails else ""))
 
+    # ---------- 예약 (시작/일시정지/재개/전원 옵션) ----------
+    def open_schedule(self):
+        if getattr(self, "_sched_win", None) and self._sched_win.winfo_exists():
+            self._sched_win.lift()
+            return
+        w = self._sched_win = tk.Toplevel(self)
+        w.title("예약 - 언제 무엇을 할지")
+        w.transient(self)
+        w.geometry("560x430")
+        ttk.Label(w, padding=8, justify="left", text=(
+            "추가한 순간부터 시간을 재서, 때가 되면 동작을 실행합니다. (프로그램을 끄면 예약은 사라집니다)\n"
+            "예) 2:00 인코딩 시작 → 4:00 일시정지 → 8:00 재개 → 9:00 전원 옵션 변경\n"
+            "지금부터 = 시:분 (예 2:30) 또는 분 (예 90).  '인코딩 시작'은 체크된 파일로 확인 없이 시작합니다.")).pack(fill="x")
+        plans = power_plans()
+        self._plan_guid = {ACT_POWER + name: g for g, name in plans}
+        acts = [ACT_START, ACT_PAUSE, ACT_RESUME] + list(self._plan_guid)
+        bar = ttk.Frame(w, padding=(8, 0))
+        bar.pack(fill="x")
+        mode = tk.StringVar(value="지금부터")
+        ttk.Combobox(bar, textvariable=mode, values=("지금부터", "날짜·시각"), width=9, state="readonly").pack(side="left")
+        val = tk.StringVar(value="2:00")
+        ttk.Entry(bar, textvariable=val, width=17).pack(side="left", padx=4)
+        act = tk.StringVar(value=ACT_START)
+        ttk.Combobox(bar, textvariable=act, values=acts, width=24, state="readonly").pack(side="left", padx=4)
+
+        def on_mode(*_):
+            val.set("2:00" if mode.get() == "지금부터" else (datetime.datetime.now() + datetime.timedelta(hours=1))
+                    .strftime("%Y-%m-%d %H:%M"))
+        mode.trace_add("write", on_mode)
+
+        tv = ttk.Treeview(w, columns=("when", "act", "st"), show="headings", height=10)
+        for c, h, wd in (("when", "예정 시각", 190), ("act", "동작", 230), ("st", "상태", 80)):
+            tv.heading(c, text=h)
+            tv.column(c, width=wd, anchor="w")
+        tv.pack(fill="both", expand=True, padx=8, pady=8)
+
+        def redraw():
+            tv.delete(*tv.get_children())
+            self.sched.sort(key=lambda e: e["at"])
+            for i, e in enumerate(self.sched):
+                dt = datetime.datetime.fromtimestamp(e["at"])
+                left = "" if e["done"] else f"  ({fmt_rel(max(0, e['at'] - time.time()))} 후)"
+                tv.insert("", "end", iid=str(i), values=(dt.strftime("%m/%d %H:%M:%S") + left, e["act"],
+                                                         "완료" if e["done"] else "대기"))
+            self._upd_sched_label()
+
+        def add():
+            if mode.get() == "지금부터":
+                sec = parse_rel(val.get())
+                if sec is None or sec <= 0:
+                    messagebox.showerror("예약", "시간 형식이 맞지 않습니다. 예: 2:30 (2시간 30분) 또는 90 (분)", parent=w)
+                    return
+                at = time.time() + sec
+            else:
+                try:
+                    at = datetime.datetime.strptime(val.get().strip(), "%Y-%m-%d %H:%M").timestamp()
+                except ValueError:
+                    messagebox.showerror("예약", "형식이 맞지 않습니다. 예: 2026-12-15 08:30", parent=w)
+                    return
+                if at <= time.time():
+                    messagebox.showerror("예약", "현재 시각보다 이후여야 합니다.", parent=w)
+                    return
+            self.sched.append({"at": at, "act": act.get(), "guid": self._plan_guid.get(act.get()), "done": False})
+            redraw()
+
+        def delete():
+            idx = sorted((int(i) for i in tv.selection()), reverse=True)
+            for i in idx:
+                del self.sched[i]
+            redraw()
+
+        def clear_done():
+            self.sched[:] = [e for e in self.sched if not e["done"]]
+            redraw()
+
+        ttk.Button(bar, text="추가", command=add).pack(side="left", padx=4)
+        row = ttk.Frame(w, padding=(8, 0, 8, 8))
+        row.pack(fill="x")
+        ttk.Button(row, text="선택 삭제", command=delete).pack(side="left")
+        ttk.Button(row, text="완료된 것 지우기", command=clear_done).pack(side="left", padx=6)
+        ttk.Button(row, text="닫기", command=w.destroy).pack(side="right")
+        self._sched_redraw = redraw
+        redraw()
+
+    def _upd_sched_label(self):
+        parts = []
+        if self.shutdown_at:
+            parts.append(f"종료 예약 {self.shutdown_at.strftime('%m/%d %H:%M')}")
+        wait = [e for e in self.sched if not e["done"]]
+        if wait:
+            nxt = min(wait, key=lambda e: e["at"])
+            parts.append(f"예약 {len(wait)}건 · 다음 {fmt_rel(max(0, nxt['at'] - time.time()))} 후 {nxt['act']}")
+        self.sdlbl.config(text="  |  ".join(parts))
+
+    def _sched_tick(self):
+        now = time.time()
+        fired = False
+        for e in self.sched:
+            if e["done"] or e["at"] > now:
+                continue
+            e["done"] = True
+            fired = True
+            try:
+                if e["act"] == ACT_START:
+                    self.start(auto=True)
+                elif e["act"] == ACT_PAUSE:
+                    if self.encoding:
+                        self._set_pause(True)
+                elif e["act"] == ACT_RESUME:
+                    if self.encoding:
+                        self._set_pause(False)
+                elif e["guid"]:
+                    set_power_plan(e["guid"])
+                    self.msg.config(text=f"전원 옵션 변경: {e['act'][len(ACT_POWER):]}")
+            except Exception as ex:
+                self.msg.config(text=f"예약 실행 실패: {e['act']} ({ex})")
+        if fired and getattr(self, "_sched_win", None) and self._sched_win.winfo_exists():
+            self._sched_redraw()
+        if self.sched or self.shutdown_at:
+            self._upd_sched_label()
+        self.after(1000, self._sched_tick)
+
+    # ---------- 종료 예약 (shutdown) ----------
+    def on_after(self, *_):
+        if self.after_done.get() == AFTER[2]:
+            self.open_shutdown()
+        elif self.shutdown_at:
+            self._cancel_shutdown()
+
+    def _cancel_shutdown(self, quiet=False):
+        subprocess.Popen(["shutdown", "-a"], creationflags=NOWIN)
+        self.shutdown_at = None
+        self._upd_sched_label()
+        if not quiet:
+            self.msg.config(text="예약된 종료를 취소했습니다")
+
+    def open_shutdown(self):
+        w = tk.Toplevel(self)
+        w.title("종료 예약")
+        w.transient(self)
+        w.grab_set()
+        w.attributes("-topmost", True)
+        default = self.shutdown_at or default_shutdown_time()
+        ttk.Label(w, padding=(12, 10, 12, 4), text="이 날짜·시각에 컴퓨터를 종료합니다 (Windows 에 예약).").pack()
+        f = ttk.Frame(w, padding=(12, 0))
+        f.pack()
+        d = tk.StringVar(value=default.strftime("%Y-%m-%d"))
+        t = tk.StringVar(value=default.strftime("%H:%M"))
+        ttk.Label(f, text="날짜 (YYYY-MM-DD)").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Entry(f, textvariable=d, width=14).grid(row=0, column=1, padx=6)
+        ttk.Label(f, text="시간 (24시간 HH:mm)").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(f, textvariable=t, width=14).grid(row=1, column=1, padx=6)
+        ttk.Label(w, padding=(12, 6), foreground="#555",
+                  text=f"현재 {datetime.datetime.now():%Y-%m-%d %H:%M}.  기본값: 새벽 0~6시면 그날 8:30, 그 외엔 다음날 8:30").pack()
+
+        def ok():
+            try:
+                target = datetime.datetime.strptime(f"{d.get().strip()} {t.get().strip()}", "%Y-%m-%d %H:%M")
+            except ValueError:
+                messagebox.showerror("종료 예약", "형식이 맞지 않습니다. 예: 2026-12-15 / 08:30", parent=w)
+                return
+            diff = int((target - datetime.datetime.now()).total_seconds())
+            if diff <= 0:
+                messagebox.showerror("종료 예약", "현재 시각보다 이후의 시간을 입력하세요.", parent=w)
+                return
+            subprocess.run(["shutdown", "-a"], creationflags=NOWIN)  # 이미 걸린 예약이 있으면 먼저 풀어야 새로 걸림
+            r = subprocess.run(["shutdown", "-s", "-t", str(diff)], creationflags=NOWIN, capture_output=True)
+            if r.returncode != 0:
+                messagebox.showerror("종료 예약", "종료 예약에 실패했습니다.\n" + r.stderr.decode("mbcs", "replace"), parent=w)
+                return
+            self.shutdown_at = target
+            self._upd_sched_label()
+            self.msg.config(text=f"{target:%m/%d %H:%M} 에 종료되도록 예약했습니다 ({fmt_rel(diff)} 후)")
+            w.destroy()
+
+        def cancel():
+            if self.shutdown_at:
+                self._cancel_shutdown()
+            self.after_done.set(AFTER[0])
+            w.destroy()
+
+        bf = ttk.Frame(w, padding=12)
+        bf.pack()
+        ttk.Button(bf, text="예약 설정", command=ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="예약 취소" if self.shutdown_at else "닫기", command=cancel).pack(side="left", padx=4)
+        w.protocol("WM_DELETE_WINDOW", lambda: (None if self.shutdown_at else self.after_done.set(AFTER[0]), w.destroy()))
+
     def confirm_shutdown(self, secs=60):
         """종료 전 카운트다운. 취소 누르면 종료하지 않고 옵션도 '아무것도 안 함'으로 되돌림."""
         w = tk.Toplevel(self)
@@ -1384,7 +1733,8 @@ class App(tk.Tk):
                     messagebox.showerror("인코딩 실패", f"{m[1]}\n\n{m[2][-1200:]}")
                 elif k == "done":
                     self.encoding = False
-                    self.proc = None
+                    self.paused = False
+                    self.btn_pause.config(state="disabled", text="일시정지")
                     with self.qlock:
                         self.queue.clear()
                     for iid, it in self.items.items():  # 중지로 남은 대기 표시 정리
