@@ -758,7 +758,9 @@ class App(tk.Tk):
         i = it["info"]
         ov = out_view(it)  # (결과 크기, 비교 기준 원본 크기)
         return ("☑" if it["checked"] else "☐", str(it["merge"]) if it.get("merge") else "☐", it["label"], it.get("mtime", ""), i["codec"], fmt_rate(i["bitrate"]),
-                i["res"] + (f" → {it['res_ov']}" if it.get("res_ov") else ""), fmt_size(i["size"]), fmt_size(ov[0]) if ov else "",
+                i["res"] + "".join(t for t in (f" → {it['res_ov']}" if it.get("res_ov") else "",
+                                              f" · 품질{it['q_ov']}" if it.get("q_ov") else "",
+                                              f" · {it['pre_ov']}" if it.get("pre_ov") else "") if t), fmt_size(i["size"]), fmt_size(ov[0]) if ov else "",
                 f"-{100 - ov[0] / ov[1] * 100:.0f}%" if ov and ov[0] < ov[1]
                 else (f"+{ov[0] / ov[1] * 100 - 100:.0f}%" if ov else ""), it["status"])
 
@@ -818,6 +820,18 @@ class App(tk.Tk):
             rm.add_command(label=("● " if cur == k else "    ") + ("원본 해상도 유지" if k == "원본" else k),
                            command=lambda k=k: self.set_res_ov(k))
         m.add_cascade(label="선택한 행만 해상도 따로" + (f" (지금: {cur})" if cur else ""), menu=rm)
+        qm = tk.Menu(m, tearoff=0)
+        curq = (it or {}).get("q_ov")
+        qm.add_command(label=("● " if not curq else "    ") + f"위 설정 따름 (지금: {self.qual.get()})", command=lambda: self.set_ov("q_ov", None))
+        for k in range(16, 35):
+            qm.add_command(label=("● " if curq == k else "    ") + str(k), command=lambda k=k: self.set_ov("q_ov", k))
+        m.add_cascade(label="선택한 행만 품질 따로" + (f" (지금: {curq})" if curq else ""), menu=qm)
+        pm = tk.Menu(m, tearoff=0)
+        curp = (it or {}).get("pre_ov")
+        pm.add_command(label=("● " if not curp else "    ") + f"위 설정 따름 (지금: {self.preset.get()})", command=lambda: self.set_ov("pre_ov", None))
+        for k in PRESETS:
+            pm.add_command(label=("● " if curp == k else "    ") + k, command=lambda k=k: self.set_ov("pre_ov", k))
+        m.add_cascade(label="선택한 행만 속도 따로" + (f" (지금: {curp})" if curp else ""), menu=pm)
         m.add_separator()
         m.add_command(label="선택한 행 체크", command=lambda: self.check_selected(True))
         m.add_command(label="선택한 행 체크 해제", command=lambda: self.check_selected(False))
@@ -832,11 +846,14 @@ class App(tk.Tk):
         m.tk_popup(e.x_root, e.y_root)
 
     def set_res_ov(self, k):
-        """선택한 행만 해상도를 따로 지정 (None = 위쪽 해상도 설정을 따름). 합치기 묶음에는 적용 안 됨."""
+        self.set_ov("res_ov", k)
+
+    def set_ov(self, key, k):
+        """선택한 행만 해상도/품질/속도를 따로 지정 (None = 위쪽 설정을 따름). 합치기 묶음에는 적용 안 됨."""
         for iid in self.tree.selection():
             if iid in self.cur_job:
                 continue
-            self.items[iid]["res_ov"] = k
+            self.items[iid][key] = k
             self.refresh(iid)
 
     def check_selected(self, v):
@@ -1197,6 +1214,8 @@ class App(tk.Tk):
             cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
         else:
             ov = its[0].get("res_ov")
+            qv = its[0].get("q_ov") or qv
+            pre = its[0].get("pre_ov") or pre
             cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0],
                             RES_SHORT[ov] if ov in RES_SHORT else hmax)
         tail = []
