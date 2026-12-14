@@ -758,7 +758,7 @@ class App(tk.Tk):
         i = it["info"]
         ov = out_view(it)  # (결과 크기, 비교 기준 원본 크기)
         return ("☑" if it["checked"] else "☐", str(it["merge"]) if it.get("merge") else "☐", it["label"], it.get("mtime", ""), i["codec"], fmt_rate(i["bitrate"]),
-                i["res"], fmt_size(i["size"]), fmt_size(ov[0]) if ov else "",
+                i["res"] + (f" → {it['res_ov']}" if it.get("res_ov") else ""), fmt_size(i["size"]), fmt_size(ov[0]) if ov else "",
                 f"-{100 - ov[0] / ov[1] * 100:.0f}%" if ov and ov[0] < ov[1]
                 else (f"+{ov[0] / ov[1] * 100 - 100:.0f}%" if ov else ""), it["status"])
 
@@ -811,6 +811,14 @@ class App(tk.Tk):
                           state="normal" if jp else "disabled",
                           command=lambda a=it["path"], b=out["path"]: open_side_by_side(a, b))
             m.add_separator()
+        rm = tk.Menu(m, tearoff=0)
+        cur = (it or {}).get("res_ov")
+        rm.add_command(label=("● " if not cur else "    ") + f"위 설정 따름 (지금: {self.res.get()})", command=lambda: self.set_res_ov(None))
+        for k in RES_OPTIONS:
+            rm.add_command(label=("● " if cur == k else "    ") + ("원본 해상도 유지" if k == "원본" else k),
+                           command=lambda k=k: self.set_res_ov(k))
+        m.add_cascade(label="선택한 행만 해상도 따로" + (f" (지금: {cur})" if cur else ""), menu=rm)
+        m.add_separator()
         m.add_command(label="선택한 행 체크", command=lambda: self.check_selected(True))
         m.add_command(label="선택한 행 체크 해제", command=lambda: self.check_selected(False))
         m.add_separator()
@@ -822,6 +830,14 @@ class App(tk.Tk):
         m.add_command(label="목록에서 제거", command=self.remove_selected)
         m.add_command(label="폴더 열기", command=self.open_folder)
         m.tk_popup(e.x_root, e.y_root)
+
+    def set_res_ov(self, k):
+        """선택한 행만 해상도를 따로 지정 (None = 위쪽 해상도 설정을 따름). 합치기 묶음에는 적용 안 됨."""
+        for iid in self.tree.selection():
+            if iid in self.cur_job:
+                continue
+            self.items[iid]["res_ov"] = k
+            self.refresh(iid)
 
     def check_selected(self, v):
         for iid in self.tree.selection():
@@ -1180,7 +1196,9 @@ class App(tk.Tk):
         if merge:
             cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
         else:
-            cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0], hmax)
+            ov = its[0].get("res_ov")
+            cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0],
+                            RES_SHORT[ov] if ov in RES_SHORT else hmax)
         tail = []
         ok = False
         proc = None
