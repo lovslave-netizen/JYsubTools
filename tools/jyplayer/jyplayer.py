@@ -36,20 +36,22 @@ for _d in (resource_dir(), os.path.normpath(os.path.join(app_dir(), "..", "bin")
 _COMMON = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "common")
 if os.path.isdir(_COMMON):  # 개발 중(스크립트 실행)에는 repo 의 common 폴더를 사용
     sys.path.insert(0, _COMMON)
+import queue  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import jyupdate  # noqa: E402
 import mpv  # noqa: E402
 from send2trash import send2trash  # noqa: E402
-from PySide6.QtCore import QByteArray, QDir, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QByteArray, QDir, QEvent, QMimeData, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtGui import (  # noqa: E402
-    QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QActionGroup, QColor, QCursor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap,
     QPolygonF,
 )
 from PySide6.QtWidgets import (  # noqa: E402
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFileSystemModel, QHBoxLayout, QLabel, QListView,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFileSystemModel, QHBoxLayout, QLabel, QLineEdit, QListView,
     QListWidget, QPushButton, QVBoxLayout,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QSizePolicy, QSlider, QSplitter, QStyledItemDelegate, QToolButton,
+    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QSizePolicy, QSlider, QSplitter, QStyle, QStyledItemDelegate, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -69,6 +71,7 @@ VK_OEM_4 = 0xDB  # [ 키
 VK_J = 0x4A
 VK_OEM_COMMA, VK_OEM_PERIOD = 0xBC, 0xBE  # , . 키
 VK_C, VK_X = 0x43, 0x58
+VK_A, VK_L, VK_Z = 0x41, 0x4C, 0x5A
 VK_MULTIPLY, VK_ADD, VK_SUBTRACT = 0x6A, 0x6B, 0x6D  # 숫자패드 * + -
 VK_NUMPAD2, VK_NUMPAD4, VK_NUMPAD6, VK_NUMPAD8 = 0x62, 0x64, 0x66, 0x68  # 숫자패드 2 4 6 8 (NumLock 켜진 상태)
 ZOOM_STEP = 0.1  # mpv video-zoom 은 로그(2^x) 단위
@@ -77,6 +80,8 @@ OSD_FONT_SIZE = 22  # 화면에 뜨는 안내 글자 크기 (720p 기준)
 
 # (Ctrl, Shift) -> 이동 초
 SEEK_STEPS = {(False, False): 5, (False, True): 10, (True, False): 30, (True, True): 60}
+WATCHED_SEC = 10  # 이만큼(초) 재생해야 '본 파일'로 표시 (잠깐 열어 본 것은 제외)
+UNDO_MAX = 20     # 재생목록 되돌리기(Ctrl+Z) 횟수
 VOLUME_STEP = 5
 VOLUME_MAX = 130
 AUDIO_DELAY_STEP = 0.1  # 소리 싱크 조절 단위(초). . 은 소리를 늦춤, , 는 앞당김
@@ -139,6 +144,12 @@ def elide_middle(name, max_chars):
     keep = max_chars - 3
     tail = keep // 2
     return name[:keep - tail] + "..." + name[-tail:]
+
+
+def no_recycle_bin(path):
+    """휴지통이 없는 위치(네트워크 드라이브·USB 등)면 True. 이런 곳은 '휴지통으로' 보내도 완전히 지워질 수 있다."""
+    root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+    return ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) != 3  # 3 = 내장 디스크
 
 
 def fmt_size(num_bytes):
@@ -247,6 +258,8 @@ _LUCIDE = {
     "folder": ('<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>'),
     "save": ('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>'),
     "open": ('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>'),
+    "sort": '<path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/>',
+    "panel": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
     "refresh": ('<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>'
                 '<path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>'),
 }
@@ -316,43 +329,226 @@ def _extra_qss():
         "QToolButton#winbtn, QToolButton#wincls { background: transparent; border: none; border-radius: 0px; padding: 0px; }\n"
         "QToolButton#winbtn:hover { background: #ebe2d0; }\n"
         "QToolButton#wincls:hover { background: #c42b1c; }\n"
-        "QSplitter::handle { background: #e2d8c6; }\n"
+        "QSplitter::handle { background: #f3ecdd; }\n"
+        "QSplitter::handle:hover { background: #cfc4b0; }\n"
         "QWidget#leftpane { background: #f3ecdd; }\n"
         "QWidget#side { background: #f3ecdd; }\n"
     )
 
 
-class MiddleElideDelegate(QStyledItemDelegate):
-    """긴 파일명은 가운데를 줄인다 (앞·뒤를 남김): hhd800.com@PRED…restored.mp4"""
+ROLE_PATH = Qt.UserRole
+ROLE_FOLDER = Qt.UserRole + 1    # 둘째 줄에 작게 보일 폴더
+ROLE_LENGTH = Qt.UserRole + 2    # 영상 길이(초)
+ROLE_PLAYING = Qt.UserRole + 3   # 지금 재생 중인 줄인지
 
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-        option.textElideMode = Qt.ElideMiddle
+
+class PlaylistDelegate(QStyledItemDelegate):
+    """재생목록 한 줄: 첫 줄 파일 이름, 둘째 줄 폴더 + 영상 길이. 재생 중인 줄은 진한 바탕."""
+
+    def _small(self, font):
+        f = QFont(font)
+        f.setPointSizeF(max(7.0, font.pointSizeF() - 1.5))
+        return f
+
+    def sizeHint(self, option, index):
+        h = QFontMetrics(option.font).height() + QFontMetrics(self._small(option.font)).height()
+        return QSize(100, h + 15)
+
+    def paint(self, p, option, index):
+        playing = bool(index.data(ROLE_PLAYING))
+        selected = bool(option.state & QStyle.State_Selected)
+        hover = bool(option.state & QStyle.State_MouseOver)
+        r = option.rect.adjusted(0, 1, 0, -1)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        bg = "#2f3237" if playing else "#d8cbb3" if selected else "#ebe2d0" if hover else None
+        if bg:
+            # 재생 중이면서 골라 둔 줄은 테두리를 더해 구분한다
+            p.setPen(QPen(QColor("#d39a2c"), 2) if playing and selected else Qt.NoPen)
+            p.setBrush(QColor(bg))
+            p.drawRoundedRect(QRectF(r).adjusted(1, 1, -1, -1), 5, 5)
+        name_col = QColor("#ffffff" if playing else "#2b2622")
+        sub_col = QColor("#cfc4b0" if playing else "#7a6f63")
+        icon = index.data(Qt.DecorationRole)   # 본 파일 체크
+        if isinstance(icon, QIcon):
+            icon.paint(p, r.x() + 7, r.y() + 7, 14, 14)
+        x, w = r.x() + 27, r.width() - 36
+        fm = QFontMetrics(option.font)
+        small = self._small(option.font)
+        sfm = QFontMetrics(small)
+        font = QFont(option.font)
+        font.setBold(playing)
+        p.setFont(font)
+        p.setPen(name_col)
+        name = QFontMetrics(font).elidedText(index.data(Qt.DisplayRole) or "", Qt.ElideMiddle, w)
+        p.drawText(QRectF(x, r.y() + 5, w, fm.height()), Qt.AlignLeft | Qt.AlignVCenter, name)
+        p.setFont(small)
+        p.setPen(sub_col)
+        y = r.y() + 6 + fm.height()
+        length = index.data(ROLE_LENGTH)
+        lw = 0
+        if length:
+            text = fmt_time(length)
+            lw = sfm.horizontalAdvance(text) + 10
+            p.drawText(QRectF(x, y, w, sfm.height()), Qt.AlignRight | Qt.AlignVCenter, text)
+        folder = sfm.elidedText(index.data(ROLE_FOLDER) or "", Qt.ElideMiddle, max(0, w - lw))
+        p.drawText(QRectF(x, y, w - lw, sfm.height()), Qt.AlignLeft | Qt.AlignVCenter, folder)
+        p.restore()
 
 
 class PlaylistWidget(QListWidget):
-    """오른쪽 재생목록 패널 - 여기로 끌어다 놓으면 (교체가 아니라) 추가된다."""
+    """오른쪽 재생목록 패널 - 밖에서 끌어다 놓으면 (교체가 아니라) 추가된다.
+    안에서는: 고르지 않은 줄에서 끌면 여러 개 선택, 이미 고른 줄을 끌면 순서 바꾸기."""
     filesDropped = Signal(list)
+    rowsMoved = Signal(list, int)  # 옮길 줄들, 끼워 넣을 자리
+    MIME = "application/x-jyplayer-rows"
 
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
+        self.setMouseTracking(True)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)  # 마우스 드래그/휠 스크롤이 부드럽게
+        self._drop_row = None
+
+    def mousePressEvent(self, ev):
+        item = self.itemAt(ev.position().toPoint())
+        self.setDragEnabled(ev.button() == Qt.LeftButton and ev.modifiers() == Qt.NoModifier
+                            and item is not None and item.isSelected())
+        super().mousePressEvent(ev)
+
+    def startDrag(self, _actions):
+        mime = QMimeData()
+        mime.setData(self.MIME, b"1")
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.MoveAction)
+        self._set_drop_row(None)
+
+    def _set_drop_row(self, row):
+        if row != self._drop_row:
+            self._drop_row = row
+            self.viewport().update()
+
+    def _row_at(self, pos):
+        """놓을 자리: 줄의 위쪽 절반이면 그 줄 앞, 아래쪽 절반이면 그 줄 뒤."""
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            return 0 if pos.y() < 0 else self.count()
+        return idx.row() + (1 if pos.y() > self.visualRect(idx).center().y() else 0)
+
+    def _is_own(self, ev):
+        return ev.source() is self and ev.mimeData().hasFormat(self.MIME)
 
     def dragEnterEvent(self, ev):
-        if ev.mimeData().hasUrls():
+        if self._is_own(ev) or ev.mimeData().hasUrls():
             ev.acceptProposedAction()
 
     def dragMoveEvent(self, ev):
-        if ev.mimeData().hasUrls():
+        if self._is_own(ev):
+            pos = ev.position().toPoint()
+            self._set_drop_row(self._row_at(pos))
+            if pos.y() < 24 or pos.y() > self.viewport().height() - 24:
+                self.startAutoScroll()
+            ev.acceptProposedAction()
+        elif ev.mimeData().hasUrls():
             ev.acceptProposedAction()
 
+    def dragLeaveEvent(self, ev):
+        self._set_drop_row(None)
+        super().dragLeaveEvent(ev)
+
     def dropEvent(self, ev):
+        if self._is_own(ev):
+            rows = sorted({i.row() for i in self.selectedIndexes()})
+            target = self._row_at(ev.position().toPoint())
+            self._set_drop_row(None)
+            ev.acceptProposedAction()
+            QTimer.singleShot(0, lambda: self.rowsMoved.emit(rows, target))  # 끌기가 끝난 뒤 목록을 다시 만든다
+            return
         urls = [u.toLocalFile() for u in ev.mimeData().urls() if u.isLocalFile()]
         if urls:
             self.filesDropped.emit(urls)
         ev.acceptProposedAction()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        if self._drop_row is None or not self.count():
+            return
+        last = self._drop_row >= self.count()
+        rect = self.visualItemRect(self.item(self.count() - 1 if last else self._drop_row))
+        y = rect.bottom() if last else rect.top()
+        p = QPainter(self.viewport())
+        p.setPen(QPen(QColor("#2f3237"), 3))
+        p.drawLine(4, y, self.viewport().width() - 4, y)
+        p.end()
+
+
+class LengthProbe(QObject):
+    """목록에 보일 영상 길이를 뒤에서 하나씩 읽는다 (화면·소리 없는 mpv 를 따로 하나 씀)."""
+    found = Signal(str, float)
+
+    def __init__(self):
+        super().__init__()
+        self._q = queue.Queue()
+        self._gen = 0
+        self._stop = False
+        self._thread = None
+
+    def request(self, paths, reset=False):
+        if reset:
+            self._gen += 1
+        for p in paths:
+            self._q.put((self._gen, p))
+        if self._thread is None and paths:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def close(self):
+        self._stop = True
+        self._q.put((-1, ""))
+        if self._thread is not None:
+            self._thread.join(2)
+
+    def _run(self):
+        pl = None
+        try:
+            pl = mpv.MPV(vo="null", ao="null", hwdec="no", pause=True, idle="yes", ytdl=False, sub_auto="no",
+                         demuxer_max_bytes="4MiB", input_default_bindings=False)
+            while not self._stop:
+                gen, path = self._q.get()
+                if self._stop:
+                    break
+                if gen != self._gen:
+                    continue
+                d = self._read(pl, path)
+                if d and not self._stop:
+                    self.found.emit(path, d)
+        except Exception:
+            pass  # 길이는 참고용이라 못 읽어도 재생에는 영향 없음
+        finally:
+            if pl is not None:
+                pl.terminate()
+
+    def _read(self, pl, path):
+        d = None
+        try:
+            pl.loadfile(path)
+            t0 = time.monotonic()
+            while not self._stop and time.monotonic() - t0 < 8:
+                if pl.path == path and pl.duration:
+                    d = float(pl.duration)
+                    break
+                if pl.idle_active and time.monotonic() - t0 > 0.5:
+                    break  # 열지 못한 파일
+                time.sleep(0.02)
+            pl.command("stop")  # 파일을 붙잡고 있지 않게 바로 놓는다 (지울 수 있어야 함)
+            t0 = time.monotonic()
+            while not pl.idle_active and time.monotonic() - t0 < 1:
+                time.sleep(0.01)
+        except Exception:
+            pass
+        return d
 
 
 class ClickSlider(QSlider):
@@ -626,6 +822,11 @@ class MainWindow(QMainWindow):
         self.root_folder = ""  # 표시용 상대경로 계산 기준
         self.pos = -1
         self._now_playing_item = None  # 선택(selection)과 별개로 "현재 재생 중" 표시용
+        self.lengths = {}          # 경로 -> 영상 길이(초). 켜져 있는 동안만 기억
+        self.undo_stack = []       # 재생목록 되돌리기용 (files, order, 현재 파일, root_folder)
+        self._scrolled_for = None  # 마지막으로 이 파일 위치로 목록을 움직였음 (같은 영상이면 다시 움직이지 않는다)
+        self._play_ticks = 0       # 지금 영상을 실제로 재생한 시간 (0.2초 단위)
+        self._last_flash = ("", 0.0)
         self.pending_deletes = []  # [경로, 완전삭제 여부, 시도 횟수]
         self.consecutive_errors = 0
         self.hanja_held = False           # 한국어 키보드에서 오른쪽 Ctrl이 한자키로 잡히는 경우 대비
@@ -646,6 +847,8 @@ class MainWindow(QMainWindow):
         self.bridge.eof.connect(self._on_eof)
         self.bridge.load_error.connect(self._on_load_error)
         self.bridge.file_loaded.connect(self._on_file_loaded)
+        self.length_probe = LengthProbe()
+        self.length_probe.found.connect(self._on_length_found)
         self.update_bridge = UpdateBridge()
         self.update_bridge.found.connect(self._on_update_found)
 
@@ -688,6 +891,8 @@ class MainWindow(QMainWindow):
         geo = self.settings.get("geometry")
         if geo:
             self.restoreGeometry(QByteArray.fromBase64(geo.encode()))
+        self.right_panel.setVisible(not self.settings.get("panel_hidden", False))
+        QTimer.singleShot(0, self._restore_panel_width)
         self._update_mode_label()
         QApplication.instance().installEventFilter(self)
         QTimer.singleShot(4000, self._start_update_check)
@@ -758,8 +963,16 @@ class MainWindow(QMainWindow):
         row2 = QHBoxLayout()
         row2.addWidget(self.lbl_index)
         row2.addWidget(self.lbl_mode)
-        row2.addStretch(1)
+        self.lbl_msg.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row2.addWidget(self.lbl_msg, 1)  # 안내 글 (영상이 없을 때도 보이게)
         row2.addWidget(self.chk_random)
+        self.btn_sub = QToolButton()
+        self.btn_sub.setText("자막")
+        self.btn_sub.setObjectName("outline")
+        self.btn_sub.setFocusPolicy(Qt.NoFocus)
+        self.btn_sub.setToolTip("영상에 들어 있는 자막 고르기 / 자막 파일 불러오기 (J = 자막 바꾸기)")
+        self.btn_sub.clicked.connect(self._show_sub_menu)
+        row2.addWidget(self.btn_sub)
         self.cmb_hwdec = QComboBox()
         self.cmb_hwdec.setFocusPolicy(Qt.NoFocus)
         self.cmb_hwdec.setToolTip("하드웨어 디코딩 (느리면 Direct3D 11 이나 끔을 시험)")
@@ -785,6 +998,11 @@ class MainWindow(QMainWindow):
         row2.addWidget(cap_cache)
         row2.addWidget(self.cmb_cache)
         row2.addWidget(self.btn_update)
+        self.btn_panel = QToolButton()
+        self.btn_panel.setFocusPolicy(Qt.NoFocus)
+        self.btn_panel.clicked.connect(self.toggle_panel)
+        icon_only(self.btn_panel, "panel", "재생목록 숨기기 / 보이기 (L)")
+        row2.addWidget(self.btn_panel)
 
         self.bar = QWidget()
         self.bar.setObjectName("bar")
@@ -808,11 +1026,12 @@ class MainWindow(QMainWindow):
         self.listw.setFocusPolicy(Qt.NoFocus)
         self.listw.itemDoubleClicked.connect(self._on_list_double_click)
         self.listw.filesDropped.connect(self.drop_to_playlist)
+        self.listw.rowsMoved.connect(self.move_rows)
         self.listw.setContextMenuPolicy(Qt.CustomContextMenu)
         self.listw.customContextMenuRequested.connect(self._on_list_context_menu)
-        # 긴 파일명: 가로 스크롤 없이 가운데를 줄인다
+        # 긴 파일명: 가로 스크롤 없이 가운데를 줄인다 (두 줄 표시)
         self.listw.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.listw.setItemDelegate(MiddleElideDelegate(self.listw))
+        self.listw.setItemDelegate(PlaylistDelegate(self.listw))
 
         def mkbtn(text, slot, icon_kind):
             b = QToolButton()
@@ -828,7 +1047,7 @@ class MainWindow(QMainWindow):
         self.btn_add.setFocusPolicy(Qt.NoFocus)
         self.btn_add.clicked.connect(self._open_add_dialog)
         icon_only(self.btn_add, "plus", "추가 (파일 또는 폴더)")
-        self.btn_remove = mkbtn("제거", self.remove_selected_from_playlist, "minus")
+        self.btn_remove = mkbtn("고른 것을 목록에서 빼기 (파일은 그대로)", self.remove_selected_from_playlist, "minus")
         self.btn_save_list = mkbtn("목록 저장", self.save_playlist, "save")
         self.btn_load_list = mkbtn("목록 열기", self.load_playlist, "open")
         self.lbl_list_count = QLabel("재생목록 · 0개")
@@ -845,22 +1064,42 @@ class MainWindow(QMainWindow):
         list_tools.addWidget(self.btn_save_list)
         list_tools.addWidget(self.btn_load_list)
 
+        # 둘째 줄: 이름으로 찾기 + 정렬
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("이름으로 찾기 (Ctrl+F)")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFocusPolicy(Qt.ClickFocus)
+        self.search.textChanged.connect(self._apply_filter)
+        self.btn_sort = QToolButton()
+        self.btn_sort.setFocusPolicy(Qt.NoFocus)
+        self.btn_sort.clicked.connect(self._show_sort_menu)
+        icon_only(self.btn_sort, "sort", "정렬")
+        find_row = QHBoxLayout()
+        find_row.setSpacing(4)
+        find_row.addWidget(self.search, 1)
+        find_row.addWidget(self.btn_sort)
+
         self.right_panel = QWidget()
+        self.right_panel.setMinimumWidth(270)
         self.right_panel.setObjectName("side")
         self.right_panel.setAttribute(Qt.WA_StyledBackground, True)
         right_layout = QVBoxLayout(self.right_panel)
         right_layout.setContentsMargins(10, 10, 10, 10)
         right_layout.setSpacing(8)
         right_layout.addLayout(list_tools)
+        right_layout.addLayout(find_row)
         right_layout.addWidget(self.listw, 1)
 
         self.splitter = QSplitter(Qt.Horizontal)
-        self.splitter.setHandleWidth(0)  # 가운데 세로 경계선 없앰
+        self.splitter.setHandleWidth(6)  # 바탕색과 같아 선은 안 보이고, 마우스를 올리면 진해진다 (끌어서 목록 폭 조절)
         self.splitter.addWidget(left)
         self.splitter.addWidget(self.right_panel)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 0)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, False)
         self.splitter.setSizes([980, 300])
+        self.splitter.splitterMoved.connect(self._on_panel_resized)
         self.titlebar = TitleBar(self)
         body = QWidget()
         body_lay = QVBoxLayout(body)
@@ -888,9 +1127,8 @@ class MainWindow(QMainWindow):
             QMessageBox QLabel { color: #000000; }
             QMessageBox QPushButton { color: #000000; background: #e4e4e4; border: 1px solid #9a9a9a; padding: 4px 14px; min-width: 64px; }
             QListWidget { background: #f3ecdd; color: #7a6f63; border: none; outline: 0; }
-            QListWidget::item { padding: 7px 10px; }
-            QListWidget::item:hover { background: #f3ecdd; }
-            QListWidget::item:selected { background: #e2d8c6; color: #2b2622; }
+            QLineEdit { background: #fbf7ee; color: #2b2622; border: 1px solid #e2d8c6; border-radius: 6px; padding: 5px 8px; selection-background-color: #2f3237; }
+            QLineEdit:focus { border-color: #2f3237; }
             QScrollBar:vertical { background: #f3ecdd; width: 12px; margin: 0; }
             QScrollBar::handle:vertical { background: #cfc4b0; min-height: 24px; border-radius: 6px; }
             QScrollBar::handle:vertical:hover { background: #a89d8c; }
@@ -909,6 +1147,8 @@ class MainWindow(QMainWindow):
             QMenu { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; padding: 4px; }
             QMenu::item { padding: 6px 18px; }
             QMenu::item:selected { background: #2f3237; color: #ffffff; }
+            QMenu::item:disabled { color: #a89d8c; background: transparent; }
+            QMenu::separator { height: 1px; background: #e2d8c6; margin: 4px 8px; }
             QSlider::groove:horizontal { height: 4px; background: #e2d8c6; border-radius: 2px; }
             QSlider::sub-page:horizontal { background: #2f3237; border-radius: 2px; }
             QSlider::handle:horizontal { width: 12px; margin: -5px 0; background: #2b2622; border-radius: 6px; }
@@ -959,6 +1199,15 @@ class MainWindow(QMainWindow):
         self._set_playlist(files, start=start, autoplay=False)
 
     @staticmethod
+    def _scan_folder_only(folder):
+        """그 폴더 안의 동영상만 (하위 폴더 제외)."""
+        try:
+            return [os.path.join(folder, n) for n in os.listdir(folder)
+                    if os.path.splitext(n)[1].lower() in VIDEO_EXTS and os.path.isfile(os.path.join(folder, n))]
+        except OSError:
+            return []
+
+    @staticmethod
     def _scan_videos(path):
         """폴더면 하위 폴더까지 재귀적으로, 파일이면 그 파일 하나를 동영상 목록으로 반환."""
         if os.path.isdir(path):
@@ -983,10 +1232,12 @@ class MainWindow(QMainWindow):
         if not os.path.isdir(folder):
             self.flash("폴더를 열 수 없음")
             return
-        files = self._scan_videos(folder)
+        # 파일 하나를 열면 같은 폴더의 영상만, 폴더를 열면 하위 폴더까지
+        files = self._scan_folder_only(folder) if start else self._scan_videos(folder)
         if start and start not in files:
             files.append(start)
         files.sort(key=natural_key)
+        self._push_undo()
         self.root_folder = folder
         self.settings["last_folder"] = folder
         self._save_settings()
@@ -995,6 +1246,8 @@ class MainWindow(QMainWindow):
     def _set_playlist(self, files, start=None, autoplay=True):
         """전달된 목록으로 재생목록을 통째로 교체한다 (폴더 열기 / 재생목록 불러오기 공용)."""
         self.files = files
+        self.search.clear()  # 찾기 글자가 남아 새 목록이 가려지지 않게
+        self._scrolled_for = None
         self._rebuild_list()
         if not files:
             self.order, self.pos = [], -1
@@ -1023,25 +1276,49 @@ class MainWindow(QMainWindow):
             rel = os.path.basename(path)
         return rel
 
-    def _rebuild_list(self):
+    def _rebuild_list(self, keep_scroll=False):
+        bar = self.listw.verticalScrollBar()
+        old = bar.value()
         self.listw.clear()
         self._now_playing_item = None  # clear()가 기존 아이템을 C++ 쪽에서 파괴하므로 참조도 함께 정리
         for p in self.files:
             self.listw.addItem(self._make_item(p))
+        self._apply_filter()
+        if keep_scroll:
+            self.listw.doItemsLayout()
+            bar.setValue(old)
+        self.length_probe.request([p for p in self.files if p not in self.lengths], reset=True)
 
-    def _item_text(self, path):
-        return self._display_name(path)
+    def _folder_text(self, path):
+        """둘째 줄에 보일 폴더. 연 폴더 안이면 그 아래 경로만, 다른 곳의 파일이면 전체 경로."""
+        folder = os.path.dirname(path)
+        if not self.root_folder:
+            return folder
+        try:
+            rel = os.path.relpath(folder, self.root_folder)
+        except ValueError:
+            return folder
+        if rel == ".":
+            return os.path.basename(folder) or folder
+        return folder if rel.startswith("..") else rel
 
     def _watch_icon(self, path):
-        """'본 파일' 표시 - 글자(✔) 대신 그린 체크 아이콘. 안 본 파일도 같은 칸을 비워 두어 글자 위치를 맞춘다."""
-        return draw_icon("check", "#7a6f63") if path in self.watched else draw_icon("none")
+        """'본 파일' 표시 - 체크 아이콘. 안 본 파일도 같은 칸을 비워 두어 글자 위치를 맞춘다."""
+        return draw_icon("check", "#a07a2c") if path in self.watched else draw_icon("none")
 
     def _make_item(self, path):
-        item = QListWidgetItem(self._item_text(path))
+        item = QListWidgetItem(os.path.basename(path))
         item.setIcon(self._watch_icon(path))
-        item.setData(Qt.UserRole, path)
+        item.setData(ROLE_PATH, path)
+        item.setData(ROLE_FOLDER, self._folder_text(path))
+        item.setData(ROLE_LENGTH, self.lengths.get(path))
         item.setToolTip(path)
         return item
+
+    def _on_length_found(self, path, seconds):
+        self.lengths[path] = seconds
+        if path in self.files:
+            self.listw.item(self.files.index(path)).setData(ROLE_LENGTH, seconds)
 
     def _set_watched(self, paths, value):
         changed = False
@@ -1053,44 +1330,147 @@ class MainWindow(QMainWindow):
                 else:
                     self.watched.discard(p)
                 if p in self.files:
-                    it = self.listw.item(self.files.index(p))
-                    it.setText(self._item_text(p))
-                    it.setIcon(self._watch_icon(p))
+                    self.listw.item(self.files.index(p)).setIcon(self._watch_icon(p))
         if changed:
             self.settings["watched"] = sorted(self.watched)
             self._save_settings()
 
-    def _show_list_menu(self, point):
-        sel = self._selected_paths()
-        m = QMenu(self)
-        a_on = m.addAction("선택 항목 '본 파일' 표시")
-        a_off = m.addAction("선택 항목 표시 해제")
-        m.addSeparator()
-        a_all = m.addAction("이 목록의 표시 전부 해제")
-        a_on.setEnabled(bool(sel))
-        a_off.setEnabled(bool(sel))
-        act = m.exec(self.listw.viewport().mapToGlobal(point))
-        if act is a_on:
-            self._set_watched(sel, True)
-        elif act is a_off:
-            self._set_watched(sel, False)
-        elif act is a_all:
-            self._set_watched(list(self.files), False)
-
     def _mark_now_playing(self, item):
-        """재생 중 표시는 글자 굵기/색으로 - Qt의 selection과 분리해서, 재생목록 항목을 선택해 지울 때
-        재생 중인 항목까지 같이 선택된 것으로 오인해 지워지는 일이 없도록 한다."""
+        """재생 중 표시 - Qt 의 선택(selection)과 분리해서, 고른 것과 재생 중인 것이 섞이지 않게 한다."""
         if self._now_playing_item is not None:
-            font = self._now_playing_item.font()
-            font.setBold(False)
-            self._now_playing_item.setFont(font)
-            self._now_playing_item.setForeground(self.listw.palette().text())
+            self._now_playing_item.setData(ROLE_PLAYING, False)
         self._now_playing_item = item
         if item is not None:
-            font = item.font()
-            font.setBold(True)
-            item.setFont(font)
-            item.setForeground(QColor("#2f3237"))
+            item.setData(ROLE_PLAYING, True)
+
+    # ---------------------------------------------------------------- 재생목록: 찾기 · 정렬 · 순서 · 되돌리기 · 폭
+    def _apply_filter(self, *_):
+        if self.listw.count() != len(self.files):
+            return  # 목록을 다시 만드는 중 (다 만든 뒤 다시 불린다)
+        words = self.search.text().lower().split()
+        shown = 0
+        for i, p in enumerate(self.files):
+            hit = all(w in p.lower() for w in words)
+            self.listw.setRowHidden(i, not hit)
+            if hit:
+                shown += 1
+            else:
+                self.listw.item(i).setSelected(False)  # 안 보이는 파일이 골라진 채 남아 같이 지워지지 않게
+        self._update_count(shown)
+
+    def _update_count(self, shown=None):
+        n = len(self.files)
+        if shown is None:
+            shown = sum(not self.listw.isRowHidden(i) for i in range(self.listw.count()))
+        self.lbl_list_count.setText(f"재생목록 · {n}개" if shown == n else f"재생목록 · {shown}/{n}개")
+
+    def _show_sort_menu(self):
+        def stat(p, attr):
+            try:
+                return getattr(os.stat(p), attr)
+            except OSError:
+                return 0
+        options = [
+            ("이름순", lambda p: natural_key(os.path.basename(p)), False),
+            ("폴더별 이름순", natural_key, False),
+            None,
+            ("최근 파일 먼저", lambda p: stat(p, "st_mtime"), True),
+            ("오래된 파일 먼저", lambda p: stat(p, "st_mtime"), False),
+            None,
+            ("용량 큰 것 먼저", lambda p: stat(p, "st_size"), True),
+            ("용량 작은 것 먼저", lambda p: stat(p, "st_size"), False),
+        ]
+        menu = QMenu(self)
+        acts = {}
+        for o in options:
+            if o is None:
+                menu.addSeparator()
+            else:
+                acts[menu.addAction(o[0])] = o
+        chosen = acts.get(menu.exec(self.btn_sort.mapToGlobal(QPoint(0, self.btn_sort.height()))))
+        if chosen and self.files:
+            self._push_undo()
+            self._scrolled_for = None
+            self._reorder(sorted(self.files, key=chosen[1], reverse=chosen[2]))
+            self.flash(f"정렬: {chosen[0]}")
+
+    def _reorder(self, files, keep_scroll=False):
+        """같은 파일들의 순서만 바꾼다. 재생 중인 영상은 끊기지 않는다."""
+        cur = self.current
+        self.files = files
+        if not self.random_mode:
+            self.order = files[:]
+            self.pos = files.index(cur) if cur in files else (0 if files else -1)
+        self._rebuild_list(keep_scroll)
+        self._update_labels()
+
+    def move_rows(self, rows, target):
+        """목록에서 끌어서 순서 바꾸기."""
+        if self.search.text().strip():
+            self.flash("찾기를 지운 뒤 순서를 바꾸세요")
+            return
+        picked = set(rows)
+        moving = [self.files[r] for r in rows]
+        rest = [p for i, p in enumerate(self.files) if i not in picked]
+        at = target - sum(r < target for r in rows)
+        new = rest[:at] + moving + rest[at:]
+        if new == self.files:
+            return
+        self._push_undo()
+        self._reorder(new, keep_scroll=True)
+        for i in range(at, at + len(moving)):
+            self.listw.item(i).setSelected(True)
+
+    def _push_undo(self):
+        if self.files:
+            self.undo_stack.append((self.files[:], self.order[:], self.current, self.root_folder))
+            del self.undo_stack[:-UNDO_MAX]
+
+    def undo_playlist(self):
+        """Ctrl+Z - 재생목록을 바로 전 상태로. 휴지통으로 보낸 파일은 되살리지 않는다 (목록만 되돌림)."""
+        if not self.undo_stack:
+            self.flash("되돌릴 것이 없습니다")
+            return
+        files, order, cur, root = self.undo_stack.pop()
+        deleting = {d[0] for d in self.pending_deletes}
+        alive = {p for p in files if p not in deleting and os.path.isfile(p)}
+        if not alive:
+            self.flash("되돌릴 목록의 파일이 없습니다", error=True)
+            return
+        playing, was_playing = self.current, self._is_playing()
+        self.files = [p for p in files if p in alive]
+        self.order = [p for p in order if p in alive] if self.random_mode else self.files[:]
+        self.root_folder = root
+        self._scrolled_for = None
+        self._rebuild_list()
+        if playing in alive:
+            self.pos = self.order.index(playing)  # 보던 영상은 끊지 않는다
+        else:
+            self.pos = self.order.index(cur) if cur in alive else 0
+            if was_playing:
+                self.play_current()
+        self._update_labels()
+        self.flash("재생목록을 되돌렸습니다")
+
+    def _on_panel_resized(self, *_):
+        w = self.splitter.sizes()[1]
+        if w > 0:
+            self.settings["panel_width"] = w
+            self.volume_save_timer.start()
+
+    def _restore_panel_width(self):
+        w = self.settings.get("panel_width")
+        if w:
+            self.splitter.setSizes([max(1, self.splitter.width() - w - self.splitter.handleWidth()), w])
+
+    def toggle_panel(self):
+        """L - 재생목록 숨기기/보이기 (전체 화면에서는 원래 숨겨져 있음)."""
+        if self.isFullScreen():
+            return
+        hide = self.right_panel.isVisible()
+        self.right_panel.setVisible(not hide)
+        self.settings["panel_hidden"] = hide
+        self._save_settings()
 
     def _on_list_double_click(self, item):
         path = item.data(Qt.UserRole)
@@ -1102,6 +1482,7 @@ class MainWindow(QMainWindow):
         path = self.current
         if not path:
             return
+        self._play_ticks = 0
         self.player["video-rotate"] = self.rotations.get(path, 0)
         self.player.audio_delay = self.audio_delays.get(path, 0.0)  # 이 파일의 소리 싱크 복원
         self.player.loadfile(path)
@@ -1193,6 +1574,7 @@ class MainWindow(QMainWindow):
         if not found:
             self.flash("동영상 파일이 아닙니다", error=True)
             return
+        self._push_undo()
         self._set_playlist(found, start=found[0])
 
     def add_to_playlist(self, paths, start=None):
@@ -1207,6 +1589,7 @@ class MainWindow(QMainWindow):
             self.flash("추가할 새 동영상이 없습니다")
             return
         new_paths.sort(key=natural_key)
+        self._push_undo()
         self.files.extend(new_paths)
         for p in new_paths:
             self.listw.addItem(self._make_item(p))
@@ -1220,35 +1603,59 @@ class MainWindow(QMainWindow):
         if self.pos < 0 and self.order:
             self.pos = self.order.index(start) if start in self.order else 0
             self.play_current()
+        self._apply_filter()
+        self.length_probe.request([p for p in new_paths if p not in self.lengths])
         self._update_labels()
         self.flash(f"{len(new_paths)}개 재생목록에 추가")
 
     def _selected_paths(self):
         rows = sorted({idx.row() for idx in self.listw.selectedIndexes()})
-        return [self.files[r] for r in rows]
+        return [self.files[r] for r in rows if not self.listw.isRowHidden(r)]
 
-    def remove_selected_or_current_from_playlist(self):
-        """Delete 키 - 재생목록에서만 뺀다. 선택이 없고 재생 중이면 지금 영상을 뺀다."""
-        if not self._selected_paths() and self._is_playing() and self.current in self.files:
-            self.listw.item(self.files.index(self.current)).setSelected(True)
-        self.remove_selected_from_playlist()
+    def select_all(self):
+        """Ctrl+A - 보이는 줄 전부 선택 (찾기로 가려진 것은 빼고)."""
+        for i in range(self.listw.count()):
+            self.listw.item(i).setSelected(not self.listw.isRowHidden(i))
 
     def _on_list_context_menu(self, pos):
-        """재생목록 우클릭 메뉴 - 재생목록에서 삭제 / 휴지통으로 이동 (파일은 Shift+Delete 와 같이 휴지통으로)."""
+        """재생목록 우클릭 메뉴 - 항상 '고른 파일'이 대상이다 (재생 중인 영상은 키보드 Delete)."""
         item = self.listw.itemAt(pos)
         if item is None:
             return
         if not item.isSelected():
             self.listw.clearSelection()
             item.setSelected(True)
+        paths = self._selected_paths()
+        head = "" if len(paths) == 1 else f"고른 {len(paths)}개 "
         menu = QMenu(self)
-        act_remove = menu.addAction("재생목록에서 삭제")
-        act_trash = menu.addAction("휴지통으로 이동")
-        chosen = menu.exec(self.listw.mapToGlobal(pos))
-        if chosen is act_remove:
-            self.remove_selected_from_playlist()
+        act_play = menu.addAction("재생") if len(paths) == 1 else None
+        if act_play:
+            menu.addSeparator()
+        act_remove = menu.addAction(head + "목록에서 빼기 (파일은 그대로)")
+        act_trash = menu.addAction(head + "파일 삭제 (휴지통)")
+        menu.addSeparator()
+        act_seen = menu.addAction(head + "'본 파일' 표시")
+        act_unseen = menu.addAction(head + "'본 파일' 표시 지우기")
+        act_unseen_all = menu.addAction("목록 전체의 '본 파일' 표시 지우기")
+        act_seen.setEnabled(any(p not in self.watched for p in paths))
+        act_unseen.setEnabled(any(p in self.watched for p in paths))
+        chosen = menu.exec(self.listw.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is act_play:
+            if paths[0] in self.order:
+                self.pos = self.order.index(paths[0])
+                self.play_current()
+        elif chosen is act_remove:
+            self.remove_paths(paths)
         elif chosen is act_trash:
-            self.delete_paths(self._selected_paths(), permanent=False)
+            self.trash_selected(paths)
+        elif chosen is act_seen:
+            self._set_watched(paths, True)
+        elif chosen is act_unseen:
+            self._set_watched(paths, False)
+        elif chosen is act_unseen_all:
+            self._set_watched(list(self.files), False)
 
     def copy_selected_to_clipboard(self):
         """Ctrl+C - 선택한 항목의 파일 경로를 클립보드에 복사."""
@@ -1270,31 +1677,26 @@ class MainWindow(QMainWindow):
         self.flash(f"{len(paths)}개 잘라냄")
 
     def remove_selected_from_playlist(self):
-        """선택한 항목을 재생목록에서만 뺀다 (디스크 파일은 그대로 둠)."""
-        rows = sorted({idx.row() for idx in self.listw.selectedIndexes()}, reverse=True)
-        if not rows:
-            self.flash("제거할 항목을 먼저 선택하세요")
+        """- 버튼: 고른 항목을 재생목록에서만 뺀다."""
+        paths = self._selected_paths()
+        if not paths:
+            self.flash("뺄 항목을 목록에서 먼저 고르세요")
             return
-        removed_current = False
-        for row in rows:
-            path = self.files.pop(row)
-            self.listw.takeItem(row)
-            self.rotations.pop(path, None)
-            if path in self.order:
-                idx = self.order.index(path)
-                self.order.pop(idx)
-                if idx < self.pos:
-                    self.pos -= 1
-                elif idx == self.pos:
-                    removed_current = True
-        if not self.order:
-            self.pos = -1
-            self.player.command("stop")
-        elif removed_current:
-            self.pos = min(self.pos, len(self.order) - 1)
-            self.play_current()
-        self._update_labels()
-        self.flash(f"{len(rows)}개 재생목록에서 제거")
+        self.remove_paths(paths)
+
+    def remove_current_from_playlist(self):
+        """Delete - 항상 지금 재생 중인 영상을 목록에서 빼고 다음 영상으로 (파일은 그대로)."""
+        if not self._is_playing():
+            self.flash("재생 중인 영상이 없습니다 (고른 파일은 우클릭으로 빼기)")
+            return
+        self.remove_paths([self.current])
+
+    def remove_paths(self, paths):
+        """재생목록에서만 뺀다 (디스크 파일은 그대로 둠). Ctrl+Z 로 되돌릴 수 있다."""
+        self._push_undo()
+        self._take_from_list(paths)
+        what = os.path.basename(paths[0]) if len(paths) == 1 else f"{len(paths)}개"
+        self.flash(f"목록에서 뺌 (파일은 그대로): {what}")
 
     def save_playlist(self):
         if not self.files:
@@ -1339,6 +1741,7 @@ class MainWindow(QMainWindow):
         if not files:
             self.flash("재생목록에 유효한 파일이 없습니다", error=True)
             return
+        self._push_undo()
         self.root_folder = os.path.dirname(path)
         self.settings["last_playlist_dir"] = self.root_folder
         self._save_settings()
@@ -1350,46 +1753,59 @@ class MainWindow(QMainWindow):
         """재생 중(일시정지 포함)이면 True, 정지 상태(아무것도 안 올라간 상태)면 False."""
         return bool(self.current) and bool(self._mpv_get("path"))
 
-    def delete_selected_or_current(self, permanent):
-        """Del 키 우선순위: ①다중 선택 ②지금 재생 중인 영상 ③정지 중이면 클릭(단일 선택)한 항목."""
-        selected = self._selected_paths()
-        if len(selected) >= 2:
-            paths = selected
-        elif self._is_playing():
-            paths = [self.current]
-        else:
-            paths = selected[:1]
-        if not paths:
-            self.flash("지울 항목을 먼저 선택하세요")
-            return
-        self.delete_paths(paths, permanent)
+    def _confirm_trash(self, title, paths):
+        """파일을 지우기 전에는 항상 묻는다."""
+        lines = [title, ""]
+        lines += ["· " + elide_middle(os.path.basename(p), 70) for p in paths[:8]]
+        if len(paths) > 8:
+            lines.append(f"  … 외 {len(paths) - 8}개")
+        danger = any(no_recycle_bin(p) for p in paths)
+        lines += ["", "휴지통이 없는 위치(네트워크·USB 등)라 완전히 지워질 수 있습니다." if danger
+                  else "파일은 휴지통으로 이동합니다."]
+        box = QMessageBox(self)
+        box.setWindowTitle("파일 삭제")
+        box.setIcon(QMessageBox.Warning)
+        box.setTextFormat(Qt.PlainText)
+        box.setText("\n".join(lines))
+        ok = box.addButton("확인", QMessageBox.AcceptRole)
+        cancel = box.addButton("취소", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel if danger else ok)  # 되돌릴 수 없는 위치면 Enter 로 바로 지워지지 않게
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is ok
 
-    def delete_current(self, permanent):
-        if self.current:
-            self.delete_paths([self.current], permanent)
-
-    def delete_paths(self, paths, permanent):
-        if not paths:
+    def trash_current(self):
+        """Shift+Delete - 항상 지금 재생 중인 영상. 다음 영상으로 넘어간 뒤 휴지통으로 보낸다.
+        확인 창이 떠 있는 동안 영상이 끝나 넘어가도, 창에 적힌 그 파일을 지운다."""
+        if not self._is_playing():
+            self.flash("재생 중인 영상이 없습니다 (고른 파일은 우클릭으로 삭제)")
             return
+        path = self.current
+        if self._confirm_trash("현재 재생 중인 파일이 지워집니다.", [path]):
+            self.delete_paths([path])
+
+    def trash_selected(self, paths):
+        """우클릭 메뉴 - 목록에서 고른 파일."""
+        title = ("재생목록에서 선택한 파일이 지워집니다." if len(paths) == 1
+                 else f"재생목록에서 선택한 파일 {len(paths)}개가 지워집니다.")
+        if self._is_playing() and self.current in paths:
+            title += "\n(지금 재생 중인 영상이 들어 있습니다)"
+        if self._confirm_trash(title, paths):
+            self.delete_paths(paths)
+
+    def _take_from_list(self, paths):
+        """목록에서 빼고, 재생 중이던 영상이 빠지면 다음 영상으로 넘어간다 (마지막이었으면 그 앞 영상)."""
         gone = set(paths)
-        removed_current = self.current in gone
-        # 1) 목록에서 먼저 빼고 (현재 영상이 지워지면) 다음 영상으로 전환 (재생 중 파일 잠금 회피)
-        rows = sorted((i for i, p in enumerate(self.files) if p in gone), reverse=True)
-        for row in rows:
+        cur = self.current
+        removed_current = cur in gone
+        was_playing = self._is_playing()
+        for row in sorted((i for i, p in enumerate(self.files) if p in gone), reverse=True):
             item = self.listw.takeItem(row)
             if item is self._now_playing_item:
                 self._now_playing_item = None
         self.files = [p for p in self.files if p not in gone]
         kept_before = sum(1 for p in self.order[:max(self.pos, 0)] if p not in gone)
-        cur = self.current
         self.order = [p for p in self.order if p not in gone]
-        changed = False
-        for p in paths:
-            if self.rotations.pop(p, None) is not None:
-                changed = True
-        if changed:
-            self._save_settings()
-
         if not self.order:
             self.pos = -1
             self.player.command("stop")
@@ -1402,14 +1818,18 @@ class MainWindow(QMainWindow):
                     self.pos = 0
                 else:
                     self.pos = len(self.order) - 1
-            self.play_current()
-        else:
+            if was_playing:
+                self.play_current()
+        elif cur:
             self.pos = self.order.index(cur)
         self._update_labels()
 
-        # 2) 잠금이 풀릴 때까지 재시도하며 삭제
+    def delete_paths(self, paths):
+        """목록에서 먼저 빼서 다음 영상으로 넘어간 뒤(재생 중 파일 잠금 회피), 휴지통으로 보낸다."""
+        self._take_from_list(paths)
         for p in paths:
-            self.pending_deletes.append([p, permanent, 0])
+            self.rotations.pop(p, None)
+            self.pending_deletes.append([p, False, 0])
         self._process_deletes()
         if self.pending_deletes:
             self.del_timer.start()
@@ -1424,7 +1844,7 @@ class MainWindow(QMainWindow):
                     os.remove(path)
                 else:
                     send2trash(path)
-                self.flash(("완전 삭제: " if permanent else "휴지통으로: ") + name)
+                self.flash(("완전 삭제: " if permanent else "파일 삭제함: ") + name)
             except FileNotFoundError:
                 pass
             except OSError as e:
@@ -1562,6 +1982,59 @@ class MainWindow(QMainWindow):
         self._update_mode_label()
         self.player.show_text(f"회전 {deg}°", "1000")
 
+    def _sub_tracks(self):
+        return [t for t in (self._mpv_get("track_list") or []) if t.get("type") == "sub"]
+
+    def _show_sub_menu(self):
+        """자막 버튼: 들어 있는 자막 고르기 / 끄기 / 자막 파일 불러오기."""
+        menu = QMenu(self)
+        playing = self._is_playing()
+        subs = self._sub_tracks() if playing else []
+        cur = self._mpv_get("sid") if subs else None
+        group = QActionGroup(menu)
+        picks = {}
+        if not subs:
+            menu.addAction("이 영상에는 자막이 없습니다" if playing else "재생 중인 영상이 없습니다").setEnabled(False)
+        for i, t in enumerate(subs, 1):
+            name = " ".join(x for x in (t.get("lang"), t.get("title")) if x) or t.get("codec") or ""
+            act = menu.addAction(f"{i}. {name}".replace("&", "&&") + ("  (파일)" if t.get("external") else ""))
+            picks[act] = t["id"]
+        if subs:
+            picks[menu.addAction("자막 끄기")] = None
+        for act, sid in picks.items():
+            act.setCheckable(True)
+            act.setChecked(sid == (cur or None))
+            group.addAction(act)
+        menu.addSeparator()
+        act_file = menu.addAction("자막 파일 불러오기...")
+        act_file.setEnabled(playing)
+        chosen = menu.exec(self.btn_sub.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        if chosen is act_file:
+            self.load_subtitle_file()
+        elif chosen in picks:
+            sid = picks[chosen]
+            self.player["sid"] = "no" if sid is None else sid
+            self.player.show_text("자막 끔" if sid is None else "자막: " + chosen.text().replace("&&", "&"), "1200")
+
+    def load_subtitle_file(self):
+        """고른 자막 파일을 불러와 다른 자막 대신 바로 보여 준다."""
+        video = self.current
+        path, _ = QFileDialog.getOpenFileName(self, "자막 파일 불러오기", os.path.dirname(video),
+                                              "자막 파일 (*.srt *.smi *.ass *.ssa *.vtt *.sub)")
+        if not path:
+            return
+        if self.current != video:
+            self.flash("고르는 동안 다음 영상으로 넘어가 자막을 붙이지 않았습니다", error=True)
+            return
+        self.attach_subtitle(path)
+
+    def attach_subtitle(self, path):
+        try:
+            self.player.command("sub-add", os.path.normpath(path), "select")
+            self.flash("자막 불러옴: " + os.path.basename(path))
+        except Exception:
+            self.flash("자막 파일을 읽지 못했습니다: " + os.path.basename(path), error=True)
+
     def cycle_subtitle(self):
         """J - 자막 트랙을 끔 -> 1번 -> 2번 ... -> 끔 순으로 바꾼다."""
         subs = [t for t in (self._mpv_get("track_list") or []) if t.get("type") == "sub"]
@@ -1613,7 +2086,7 @@ class MainWindow(QMainWindow):
             return
         self.fs_bar.hide()
         self.bar.show()
-        self.right_panel.show()
+        self.right_panel.setVisible(not self.settings.get("panel_hidden", False))
         self.titlebar.show()
         self.video.unsetCursor()
         if self._was_maximized:
@@ -1675,7 +2148,20 @@ class MainWindow(QMainWindow):
             self.hanja_held = False
             self.hangul_held = False
             return False
-        if et != QEvent.KeyPress or QApplication.activeModalWidget() is not None:
+        if (et == QEvent.MouseButtonPress and self.search.hasFocus()
+                and not self.search.rect().contains(self.search.mapFromGlobal(QCursor.pos()))):
+            self.search.clearFocus()  # 다른 곳을 누르면 단축키가 다시 먹게
+        if (et != QEvent.KeyPress or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None):
+            return False
+        if self.search.hasFocus():  # 찾기 칸에 글자를 치는 중에는 단축키를 쓰지 않는다
+            if ev.nativeVirtualKey() == VK_ESCAPE:
+                self.search.clear()
+                self.search.clearFocus()
+                return True
+            if ev.nativeVirtualKey() == VK_RETURN:
+                self.search.clearFocus()
+                return True
             return False
         return self.handle_key(ev)
 
@@ -1718,12 +2204,13 @@ class MainWindow(QMainWindow):
         elif vk == VK_NEXT:
             self.next_video()
         elif vk == VK_DELETE:
-            # Delete = 재생목록에서만 빼기 (파일은 그대로), Shift+Delete = 휴지통으로 보내기
+            # 키보드는 항상 '지금 재생 중인 영상'만. 목록에서 고른 파일은 우클릭 메뉴로 지운다
+            # Delete = 재생목록에서만 빼기 (파일은 그대로), Shift+Delete = 확인 후 휴지통
             if not ev.isAutoRepeat():
                 if shift:
-                    self.delete_selected_or_current(permanent=False)
+                    self.trash_current()
                 else:
-                    self.remove_selected_or_current_from_playlist()
+                    self.remove_current_from_playlist()
         elif vk == VK_SPACE:
             if not ev.isAutoRepeat():
                 self.toggle_pause()
@@ -1736,6 +2223,20 @@ class MainWindow(QMainWindow):
         elif vk == VK_X and ctrl:
             if not ev.isAutoRepeat():
                 self.cut_selected_from_playlist()
+        elif vk == VK_A and ctrl:
+            self.select_all()
+        elif vk == VK_Z and ctrl:
+            if not ev.isAutoRepeat():
+                self.undo_playlist()
+        elif vk == VK_F and ctrl:
+            if not self.isFullScreen():
+                if not self.right_panel.isVisible():
+                    self.toggle_panel()
+                self.search.setFocus()
+                self.search.selectAll()
+        elif vk == VK_L:
+            if not ev.isAutoRepeat():
+                self.toggle_panel()
         elif vk == VK_P:
             if not ev.isAutoRepeat():
                 self.rotate(-90 if shift else 90)
@@ -1773,6 +2274,7 @@ class MainWindow(QMainWindow):
 
     def _on_eof(self):
         if self.current and self.player.eof_reached:
+            self._set_watched([self.current], True)  # 10초보다 짧은 영상도 끝까지 보면 표시
             self.next_video(auto=True)
 
     def _on_load_error(self):
@@ -1787,9 +2289,12 @@ class MainWindow(QMainWindow):
     def _on_file_loaded(self):
         self.consecutive_errors = 0
         if self.current:
-            self._set_watched([self.current], True)
+            name = os.path.basename(self.current)
+            msg, when = self._last_flash
+            if msg and time.monotonic() - when < 2:
+                name = f"{msg}\n{name}"  # 방금 뜬 안내(무엇을 지웠는지 등)가 새 파일명에 덮이지 않게 같이 보여 준다
             try:
-                self.player.show_text(os.path.basename(self.current), "3000")  # 처음 열 때 파일명을 3초
+                self.player.show_text(name, "3000")  # 처음 열 때 파일명을 3초
             except Exception:
                 pass
         # 기본(default) 표시가 없는 자막(캠코더 MTS 의 PGS 등)은 mpv 가 자동으로 안 켜므로 첫 자막을 켠다
@@ -1954,6 +2459,7 @@ class MainWindow(QMainWindow):
         token = self._msg_token
         self.lbl_msg.setStyleSheet("color: #b42318;" if error else "")
         self.lbl_msg.setText(msg)
+        self._last_flash = (msg, time.monotonic())
         try:
             self.player.show_text(msg, "3000")
         except Exception:
@@ -1969,7 +2475,8 @@ class MainWindow(QMainWindow):
             idx = self.files.index(path) + 1 if path in self.files else 0
             self.lbl_index.setText(f"{idx} / {len(self.files)}")
             self._mark_now_playing(self.listw.item(idx - 1) if idx else None)
-            if idx:
+            if idx and self._scrolled_for != path:  # 영상이 바뀔 때만 목록을 움직인다
+                self._scrolled_for = path
                 self.listw.scrollToItem(self.listw.item(idx - 1))
         else:
             self.lbl_name.setText("재생 중인 영상 없음")
@@ -1977,7 +2484,7 @@ class MainWindow(QMainWindow):
             self.lbl_index.setText(f"0 / {len(self.files)}")
             self.lbl_time.setText("--:-- / --:--")
             self.slider.setValue(0)
-        self.lbl_list_count.setText(f"재생목록 · {len(self.files)}개")
+        self._update_count()
         self._update_mode_label()
 
     def _update_mode_label(self):
@@ -2012,6 +2519,10 @@ class MainWindow(QMainWindow):
             # 버튼은 "누르면 일어날 동작"을 보여줌: 재생 중엔 일시정지 아이콘, 멈춰 있으면 재생 아이콘
             self.btn_play.setIcon(draw_icon("play_f" if (t is None or paused) else "pause_f", "#ffffff"))
             self.fs_bar.btn_play.setIcon(self.btn_play.icon())
+            if t is not None and not paused:
+                self._play_ticks += 1
+                if self._play_ticks == WATCHED_SEC * 5:
+                    self._set_watched([self.current], True)
             if d and t is not None:
                 for sl in (self.slider, self.fs_bar.slider):
                     if not sl.dragging:
@@ -2069,6 +2580,7 @@ class MainWindow(QMainWindow):
         self.settings["last_current"] = self.current
         self.settings["last_root_folder"] = self.root_folder
         self._save_settings()
+        self.length_probe.close()
         try:
             self.player.terminate()
         except Exception:
