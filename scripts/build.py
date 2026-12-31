@@ -55,7 +55,8 @@ def build_tools(cfg):
         cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
                "--name", t["exe"], "--distpath", os.path.join(STAGE, t["id"]),
                "--workpath", os.path.join(wd, "w"), "--specpath", wd,
-               "--paths", os.path.join(ROOT, "common")]
+               "--paths", os.path.join(ROOT, "common"),
+               "--paths", os.path.dirname(os.path.join(ROOT, t["entry"]))]
         if t.get("icon"):
             cmd += ["--icon", os.path.join(ROOT, t["icon"])]
         for m in t.get("excludes", []):

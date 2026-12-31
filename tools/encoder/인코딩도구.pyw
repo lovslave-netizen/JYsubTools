@@ -15,8 +15,15 @@ import queue
 import re
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "common"))  # 개발 중 실행용 (설치본은 불필요)
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+sys.path.insert(0, os.path.join(_HERE, "..", "..", "common"))  # 개발 중 실행용 (설치본은 불필요)
 import jyupdate  # 자체 업데이트 (gh 로 확인/받기)
+try:
+    import remote_web
+except Exception:
+    remote_web = None
 
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts",
              ".mts", ".flv", ".webm", ".mpg", ".mpeg", ".vob", ".3gp"}
@@ -29,6 +36,43 @@ ENCODERS = {
     "qsv": ("N150  (Intel QSV)", 24),
     "amf": ("9070XT  (AMD AMF)", 24),
     "cpu_av1": ("CPU  (AV1 libaom)", 32),
+}
+
+MERGE_MODES = {
+    "keep_res": "원본 해상도 유지 · MKV",
+    "max_res": "가장 큰 해상도 맞춤",
+    "copy": "단순 합치기 (재인코딩 없음)",
+}
+
+MERGE_MODE_SHORT = {
+    "keep_res": "원본유지·MKV",
+    "max_res": "최대해상도",
+    "copy": "단순합치기",
+}
+
+MERGE_MODE_DESC = {
+    "keep_res": "각 영상 원래 해상도 그대로 압축 후 MKV 결합 (PC 플레이어용 · 용량 절감 최적)",
+    "max_res": "묶음 중 가장 큰 해상도에 맞춰 압축 (폰·TV 포함 모든 기기 호환)",
+    "copy": "재인코딩 없이 초고속 이어 붙이기 (코덱·해상도 동일 권장 · 원본/자동삭제 보호)",
+}
+
+# 포켓 시간표 (Timetable Rack) 색상 토큰
+THEME = {
+    "slate": "#1b2024",
+    "slate_btn": "#2b343b",
+    "slate_hover": "#39454e",
+    "slate_line": "#444f57",
+    "slate_muted": "#c9c3b4",
+    "ivory": "#f4efe2",
+    "ivory_strip": "#e8e1cf",
+    "ivory_sel": "#e4dbc4",
+    "ivory_line": "#cfc7b4",
+    "ink": "#1b2024",
+    "muted": "#4a4f55",
+    "vermilion": "#d94e28",
+    "vermilion_hi": "#be3f1d",
+    "green": "#227a56",
+    "green_hi": "#1a6144",
 }
 
 SETTINGS = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "인코딩도구.json")
@@ -243,6 +287,63 @@ def fmt_len(sec):
     return f"{h}:{r // 60:02d}:{r % 60:02d}" if h else f"{r // 60}:{r % 60:02d}"
 
 
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
+
+
+def merge_badge(n):
+    """합침 묶음 번호를 동그란 모양(①②③…)으로 표시. 미지정은 '·'."""
+    n = int(n or 0)
+    if n <= 0:
+        return "·"
+    return _CIRCLED[n - 1] if n <= len(_CIRCLED) else f"({n})"
+
+
+def next_start_schedule(sched, favs, now_ts=None):
+    """대기 중인 가장 빠른 '인코딩 시작' 예약 시각(timestamp). 없으면 None."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    cands = [e["at"] for e in (sched or [])
+             if not e.get("done") and e.get("act") == ACT_START and e.get("at", 0) > now_ts]
+    cands += [f["next"] for f in (favs or [])
+              if f.get("on") and f.get("act") == ACT_START and f.get("next") and f["next"] > now_ts]
+    return min(cands) if cands else None
+
+
+def calc_eta(selected_items, speed_px_per_sec, par=1, start_ts=None, now_ts=None):
+    """선택된 항목들의 총 재생시간·예상 인코딩 시간·예상 완료 시각을 계산한다."""
+    now_ts = time.time() if now_ts is None else float(now_ts)
+    sel = list(selected_items or [])
+    if not sel:
+        return {"count": 0, "total_dur": 0.0, "est_sec": None, "start_ts": now_ts,
+                "end_ts": None, "from_sched": False, "headline": "선택 없음",
+                "detail": "선택된 항목 없음"}
+    dur = sum(it["info"]["duration"] for it in sel)
+    work = sum(it["info"]["duration"] * pixels(it["info"]["res"]) * (1 - it.get("pct", 0) / 100) for it in sel)
+    from_sched = start_ts is not None and float(start_ts) > now_ts
+    base_ts = float(start_ts) if from_sched else now_ts
+    if not speed_px_per_sec:
+        return {"count": len(sel), "total_dur": dur, "est_sec": None, "start_ts": base_ts,
+                "end_ts": None, "from_sched": from_sched,
+                "headline": f"선택 {len(sel)}개 · {fmt_dur(dur)}",
+                "detail": f"선택 {len(sel)}개  |  총 재생시간 {fmt_dur(dur)}  |  예상 시간은 첫 인코딩 후 계산됩니다"}
+    est_sec = work / (float(speed_px_per_sec) * (2 if par == 2 else 1))
+    end_ts = base_ts + est_sec
+    now_dt = datetime.datetime.fromtimestamp(now_ts)
+    start_dt = datetime.datetime.fromtimestamp(base_ts)
+    end_dt = datetime.datetime.fromtimestamp(end_ts)
+    diff_days = (end_dt.date() - now_dt.date()).days
+    day_prefix = "" if diff_days == 0 else ("내일 " if diff_days == 1 else f"{end_dt.month}/{end_dt.day}({WEEK[end_dt.weekday()]}) ")
+    lead = f"{start_dt:%H:%M}" if from_sched else "지금"
+    headline = f"{lead} → {day_prefix}{end_dt:%H:%M}"
+    wd = WEEK[end_dt.weekday()]
+    ampm = "오전" if end_dt.hour < 12 else "오후"
+    detail = (f"선택 {len(sel)}개  |  총 재생 {fmt_dur(dur)}  |  예상 {fmt_dur(est_sec)}"
+              f"  |  예상 완료 {end_dt.month}/{end_dt.day}({wd}) {ampm} {end_dt.hour % 12 or 12}:{end_dt.minute:02d}")
+    if from_sched:
+        detail += f" ({fmt_when(start_dt)} 시작 기준)"
+    return {"count": len(sel), "total_dur": dur, "est_sec": est_sec, "start_ts": base_ts,
+            "end_ts": end_ts, "from_sched": from_sched, "headline": headline, "detail": detail}
+
+
 def suspend_proc(proc, on):
     """ffmpeg 프로세스 일시정지/재개 (Windows NtSuspendProcess / NtResumeProcess)."""
     try:
@@ -376,13 +477,77 @@ def enc_args(enc, q, preset, ten):
             "-pix_fmt", "p010le" if ten else "nv12"]
 
 
+def write_concat_list(paths, list_path):
+    """ffmpeg concat demuxer 용 목록 파일을 UTF-8 로 작성한다 (작은따옴표 이스케이프 포함)."""
+    with open(list_path, "w", encoding="utf-8") as f:
+        for p in paths:
+            esc = os.path.abspath(p).replace("'", "'\\''")
+            f.write(f"file '{esc}'\n")
+
+
+def check_copy_compat(items):
+    """단순 합치기(-c copy) 전 호환성 점검. 서로 다른 속성이 있으면 경고 문구 목록을 돌려준다."""
+    warns = []
+    codecs = sorted({i.get("codec", "?") for _, i in items})
+    if len(codecs) > 1:
+        warns.append(f"코덱이 다름 ({', '.join(codecs)})")
+    reses = sorted({i.get("res", "?") for _, i in items})
+    if len(reses) > 1:
+        warns.append(f"해상도가 다름 ({', '.join(reses)})")
+    audios = {bool(i.get("audio", True)) for _, i in items}
+    if len(audios) > 1:
+        warns.append("소리 있는 영상과 없는 영상이 섞여 있음")
+    tens = {bool(i.get("tenbit", False)) for _, i in items}
+    if len(tens) > 1:
+        warns.append("8비트와 10비트 영상이 섞여 있음")
+    return warns
+
+
+def build_copy_merge_cmd(list_path, dst):
+    """재인코딩 없이 ffmpeg concat demuxer(-c copy)로 그대로 이어 붙이는 명령."""
+    return [FFMPEG, "-hide_banner", "-nostats", "-y", "-progress", "pipe:1",
+            "-f", "concat", "-safe", "0", "-i", list_path,
+            "-c", "copy", "-map_metadata", "0", "-map_chapters", "-1", dst]
+
+
+def build_keep_res_seg_cmd(src, dst, enc, q, preset, info, any_audio, hmax=0, tenbit=None):
+    """원본 해상도 유지 합치기용 개별 조각(.mkv) 인코딩 명령.
+    각 파일 원래 해상도를 유지(상단 해상도 상한 hmax 만 적용)하고, 오디오는 48kHz stereo AAC 로 통일한다."""
+    cmd = [FFMPEG, "-hide_banner", "-nostats", "-y", "-progress", "pipe:1", "-i", src]
+    vd = info.get("vdur") or info.get("duration") or 0
+    try:
+        sw, sh = (int(x) for x in info["res"].split("x"))
+    except (ValueError, KeyError):
+        sw = sh = 0
+    tw, th = fit_short(sw, sh, hmax)
+    vf = "[0:v:0]"
+    if (tw, th) != (sw, sh) and tw > 0 and th > 0:
+        vf += f"scale={tw}:{th},"
+    trim_v = f",trim=duration={vd:.3f}" if vd > 0 else ""
+    parts = [f"{vf}setsar=1,setpts=PTS-STARTPTS{trim_v},setpts=PTS-STARTPTS[outv]"]
+    if any_audio:
+        trim_a = f",atrim=duration={vd:.3f}" if vd > 0 else ""
+        if info.get("audio", True):
+            parts.append(f"[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                         f"asetpts=PTS-STARTPTS,apad{trim_a},asetpts=PTS-STARTPTS[outa]")
+        else:
+            parts.append(f"anullsrc=r=48000:cl=stereo{trim_a},asetpts=PTS-STARTPTS[outa]")
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[outv]"]
+    if any_audio:
+        cmd += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+    cmd += ["-map_metadata", "0", "-map_chapters", "-1"]
+    use_ten = info.get("tenbit", False) if tenbit is None else bool(tenbit)
+    cmd += enc_args(enc, q, preset, use_ten) + [dst]
+    return cmd
+
+
 def build_merge_cmd(items, dst, enc, q, preset, hmax=0):
     """items = [(경로, info), ...] 를 순서대로 이어 붙이면서 H.265 로 인코딩 (concat 필터 - 해상도/코덱이 달라도 됨).
-    해상도는 첫 영상 기준(다르면 비율 유지 + 검은 여백), 음성이 없는 영상은 무음으로 채우고, 자막/챕터는 버린다."""
+    해상도는 묶음 중 가장 큰 영상 기준(다르면 비율 유지 + 검은 여백), 음성이 없는 영상은 무음으로 채우고, 자막/챕터는 버린다."""
     cmd = [FFMPEG, "-hide_banner", "-nostats", "-y", "-progress", "pipe:1"]
     for path, _ in items:
         cmd += ["-i", path]
-    first = items[0][1]
+    best = max((i for _, i in items), key=lambda i: pixels(i["res"]))
     # 프레임은 묶음 중 가장 높은 값에 맞춘다 (낮은 영상은 같은 장면을 반복해 채움 → 높은 영상이 깎이지 않음)
     def _fps_val(s):
         try:
@@ -395,7 +560,7 @@ def build_merge_cmd(items, dst, enc, q, preset, hmax=0):
         fps = "30"
     same_res = len({i["res"] for _, i in items}) == 1
     try:
-        w, h = (int(x) for x in first["res"].split("x"))
+        w, h = (int(x) for x in best["res"].split("x"))
     except ValueError:
         w = h = 0
         same_res = True
@@ -509,15 +674,261 @@ class App(tk.Tk):
         self.cur_job = []          # 지금 인코딩 중인 iid 들
         self.sort_rev = {}
         self._sum_pending = False
+        self._remote_srv = None
+        self.remote_urls = []
         self._ui()
         self._load_settings()
+        self._apply_remote_state()
+        self._upd_cfg_summary()
         self._upd_sched_label()
+        self.sched_summary()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._pump)
         self.after(1000, self._sched_tick)
 
-    # ---------- UI ----------
+    def _on_close(self):
+        if self._remote_srv is not None:
+            self._remote_srv.stop()
+            self._remote_srv = None
+        self.destroy()
+
+    def run_on_ui(self, fn, timeout=8.0):
+        """다른 스레드(원격 웹 요청 등)에서 안전하게 Tkinter 메인 스레드 함수를 실행하고 결과를 받는다."""
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        ev = threading.Event()
+        box = {}
+
+        def _work():
+            try:
+                box["val"] = fn()
+            except Exception as ex:
+                box["err"] = ex
+            finally:
+                ev.set()
+
+        self.after(0, _work)
+        if not ev.wait(timeout):
+            raise TimeoutError("UI 응답 시간 초과")
+        if "err" in box:
+            raise box["err"]
+        return box.get("val")
+
+    def _apply_remote_state(self):
+        if remote_web is None:
+            self.remote_urls = []
+            return
+        if self.remote_enabled.get():
+            if self._remote_srv is None:
+                try:
+                    self._remote_srv = remote_web.RemoteWebServer(self._make_remote_bridge(), port=self.remote_port)
+                    self._remote_srv.start()
+                    self.remote_urls = list(self._remote_srv.urls)
+                except OSError as ex:
+                    self._remote_srv = None
+                    self.remote_urls = []
+                    self.msg.config(text=f"원격 웹 시작 실패 (포트 {self.remote_port}): {ex}")
+        else:
+            if self._remote_srv is not None:
+                self._remote_srv.stop()
+                self._remote_srv = None
+            self.remote_urls = []
+        self._upd_sched_label()
+
+    def _make_remote_bridge(self):
+        app = self
+
+        class _Bridge:
+            def get_state(self):
+                def _collect():
+                    items = []
+                    for iid in app.tree.get_children():
+                        it = app.items[iid]
+                        i = it["info"]
+                        ov = out_view(it)
+                        ratio = ""
+                        if it.get("bad"):
+                            ratio = "⚠ 잘못됨"
+                        elif ov:
+                            ratio = f"-{100 - ov[0] / ov[1] * 100:.0f}%" if ov[0] < ov[1] else f"+{ov[0] / ov[1] * 100 - 100:.0f}%"
+                        items.append({
+                            "iid": iid, "label": it["label"], "dur": fmt_len(i["duration"]),
+                            "codec": i["codec"], "res": i["res"], "size": fmt_size(i["size"]),
+                            "outsize": fmt_size(ov[0]) if ov else "", "ratio": ratio,
+                            "status": it["status"], "checked": bool(it["checked"]),
+                            "merge": int(it.get("merge") or 0), "bad": bool(it.get("bad")),
+                        })
+                    favs = [{
+                        "time": f["time"], "act": f["act"], "on": bool(f.get("on")),
+                        "days_text": app._days_text(f.get("days")),
+                        "next_text": fmt_when(datetime.datetime.fromtimestamp(f["next"])) if f.get("on") and f.get("next") else "",
+                    } for f in app.favs]
+                    sched = [{
+                        "when": fmt_when(datetime.datetime.fromtimestamp(e["at"])),
+                        "act": e["act"],
+                        "state": "놓침" if e.get("missed") else ("완료" if e.get("done") else "대기"),
+                    } for e in app.sched]
+                    return {
+                        "encoding": bool(app.encoding), "paused": bool(app.paused), "busy": bool(app.busy),
+                        "progress": float(app.pb["value"]), "msg": app.msg.cget("text"),
+                        "eta": app.current_eta(),
+                        "settings": {
+                            "enc": app.enc.get(), "q": app.qual.get(), "res": app.res.get(),
+                            "preset": app.preset.get(), "par": app.par.get(),
+                            "merge_mode": app.merge_mode.get(), "auto_del": bool(app.auto_del.get()),
+                        },
+                        "encoders": {k: v[0] for k, v in ENCODERS.items()},
+                        "merge_modes": dict(MERGE_MODES),
+                        "res_options": list(RES_OPTIONS),
+                        "presets": list(PRESETS),
+                        "items": items,
+                        "schedule": {"off_after": bool(app.off_after.get()), "favs": favs,
+                                     "sched": sched, "acts": app._acts()},
+                    }
+                return app.run_on_ui(_collect)
+
+            def scan(self, path):
+                def _do():
+                    p = (path or "").strip()
+                    if not p or not os.path.isdir(p):
+                        return {"ok": False, "error": "유효한 폴더 경로가 아닙니다"}
+                    if app.busy:
+                        return {"ok": False, "error": "이미 스캔 중입니다"}
+                    app._scan([p], True)
+                    return {"ok": True}
+                return app.run_on_ui(_do)
+
+            def toggle(self, body):
+                def _do():
+                    act = body.get("action")
+                    if act == "all":
+                        app.set_all(True)
+                    elif act == "none":
+                        app.set_all(False)
+                    elif act == "non_hevc":
+                        app.select_non_hevc()
+                    elif act == "not_encoded":
+                        app.select_not_encoded()
+                    elif act == "clear":
+                        app.clear()
+                    elif body.get("iid") in app.items:
+                        iid = body["iid"]
+                        it = app.items[iid]
+                        if app.encoding:
+                            if iid not in app.cur_job:
+                                it["checked"] = not it["checked"]
+                                if it["checked"]:
+                                    app._enqueue([iid])
+                                else:
+                                    app._dequeue(iid)
+                                app.refresh(iid)
+                        elif not app.busy:
+                            it["checked"] = not it["checked"]
+                            app.refresh(iid)
+                    return {"ok": True}
+                return app.run_on_ui(_do)
+
+            def merge_group(self, iid):
+                def _do():
+                    if app.busy or app.encoding or iid not in app.items:
+                        return {"ok": False}
+                    it = app.items[iid]
+                    top = max((x.get("merge") or 0 for k, x in app.items.items() if k != iid), default=0)
+                    nxt = (it.get("merge") or 0) + 1
+                    it["merge"] = nxt if nxt <= top + 1 else 0
+                    if it["merge"]:
+                        it["checked"] = True
+                    app.refresh(iid)
+                    return {"ok": True}
+                return app.run_on_ui(_do)
+
+            def update_settings(self, body):
+                def _do():
+                    if body.get("enc") in ENCODERS:
+                        changed = body["enc"] != app.enc.get()
+                        app.enc.set(body["enc"])
+                        if changed and body.get("enc_changed"):
+                            app.on_enc()
+                    if "q" in body and not (body.get("enc_changed")):
+                        try:
+                            q = int(body["q"])
+                            if 16 <= q <= 34:
+                                app.qual.set(q)
+                        except (TypeError, ValueError):
+                            pass
+                    if body.get("res") in RES_SHORT:
+                        app.res.set(body["res"])
+                    if body.get("preset") in PRESETS:
+                        app.preset.set(body["preset"])
+                    if body.get("par") in (1, 2):
+                        app.par.set(body["par"])
+                    if body.get("merge_mode") in MERGE_MODES:
+                        app.merge_mode.set(body["merge_mode"])
+                    if "auto_del" in body:
+                        app.auto_del.set(bool(body["auto_del"]))
+                    app._save_settings()
+                    return {"ok": True}
+                return app.run_on_ui(_do)
+
+            def control(self, action):
+                def _do():
+                    if action == "start":
+                        if app.encoding or app.busy:
+                            return {"ok": False, "error": "이미 작업 중입니다"}
+                        app.start(auto=True)
+                    elif action == "pause":
+                        if app.encoding:
+                            app._set_pause(True)
+                    elif action == "resume":
+                        if app.encoding:
+                            app._set_pause(False)
+                    elif action == "stop":
+                        if app.encoding:
+                            app.stop()
+                    return {"ok": True}
+                return app.run_on_ui(_do)
+
+            def schedule_action(self, body):
+                def _do():
+                    act = body.get("action")
+                    if act == "toggle_off_after":
+                        app.off_after.set(not app.off_after.get())
+                        app._upd_sched_label()
+                    elif act == "toggle_fav":
+                        idx = int(body.get("index", -1))
+                        if 0 <= idx < len(app.favs):
+                            f = app.favs[idx]
+                            f["on"] = not f.get("on")
+                            f["next"] = app._fav_next(f) if f["on"] else None
+                            app._save_settings()
+                            app._upd_sched_label()
+                    elif act == "add_one":
+                        hm = parse_clock(str(body.get("time", "")))
+                        if not hm:
+                            return {"ok": False, "error": "시각 형식이 맞지 않습니다 (예: 20:00)"}
+                        dt = next_clock(*hm)
+                        acts = app._acts()
+                        a = body.get("act") if body.get("act") in acts else ACT_START
+                        app.sched.append({"at": dt.timestamp(), "act": a,
+                                          "guid": getattr(app, "_plan_guid", {}).get(a), "done": False})
+                        app.sched.sort(key=lambda e: e["at"])
+                        app._upd_sched_label()
+                    elif act == "del_one":
+                        idx = int(body.get("index", -1))
+                        if 0 <= idx < len(app.sched):
+                            del app.sched[idx]
+                            app._upd_sched_label()
+                    w = getattr(app, "_sched_win", None)
+                    if w and w.winfo_exists() and hasattr(app, "_sched_redraw"):
+                        app._sched_redraw()
+                    return {"ok": True}
+                return app.run_on_ui(_do)
+
+        return _Bridge()
+
+    # ---------- UI (포켓 시간표 · Timetable Rack) ----------
     def _big_fonts(self):
-        """글자·줄 높이·버튼을 크게 (원격으로 폰에서 눌러도 잘 맞도록)."""
+        """글자·줄 높이·버튼을 크게 (원격으로 폰에서 눌러도 잘 맞도록) + 포켓 시간표 테마."""
         import tkinter.font as tkfont
         for n in ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont", "TkCaptionFont", "TkSmallCaptionFont"):
             try:
@@ -525,128 +936,312 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
         lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-        self.row_h = int(lh * 2.0)
+        self.row_h = int(lh * 2.1)
+        self.configure(bg=THEME["ivory"])
         st = ttk.Style(self)
-        st.configure("Treeview", rowheight=self.row_h)
-        st.configure("Treeview.Heading", padding=(4, 8))
-        st.configure("TButton", padding=(10, 7))
-        st.configure("Go.TButton", padding=(16, 10), font=("", UI_FONT + 1, "bold"))
-        st.configure("TCheckbutton", padding=(4, 6))
-        st.configure("TRadiobutton", padding=(4, 6))
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", font=("", UI_FONT), background=THEME["ivory"], foreground=THEME["ink"])
+        st.configure("TFrame", background=THEME["ivory"])
+        st.configure("TLabelframe", background=THEME["ivory"], bordercolor=THEME["ivory_line"])
+        st.configure("TLabelframe.Label", background=THEME["ivory"], foreground=THEME["ink"], font=("", UI_FONT, "bold"))
+        st.configure("TLabel", background=THEME["ivory"], foreground=THEME["ink"])
+        st.configure("TCheckbutton", background=THEME["ivory"], foreground=THEME["ink"], padding=(4, 6))
+        st.configure("TRadiobutton", background=THEME["ivory"], foreground=THEME["ink"], padding=(4, 6))
+        st.configure("TButton", padding=(11, 6), background="#e5decb", foreground=THEME["ink"],
+                     bordercolor="#c2b9a5", lightcolor="#e5decb", darkcolor="#c2b9a5", relief="flat", borderwidth=1)
+        st.map("TButton", background=[("active", "#d8ceb6"), ("disabled", "#ece6d8")],
+               foreground=[("disabled", "#9a9486")])
+        st.configure("Go.TButton", padding=(18, 9), background=THEME["vermilion"], foreground="#ffffff",
+                     bordercolor=THEME["vermilion"], font=("", UI_FONT + 1, "bold"))
+        st.map("Go.TButton", background=[("active", THEME["vermilion_hi"]), ("disabled", "#8d5b4d")],
+               foreground=[("disabled", "#e5dbd8")])
+        st.configure("Treeview", rowheight=self.row_h, background=THEME["ivory"], fieldbackground=THEME["ivory"],
+                     foreground=THEME["ink"], bordercolor=THEME["ivory_line"], relief="flat")
+        st.configure("Treeview.Heading", padding=(6, 9), background=THEME["ivory_strip"], foreground=THEME["ink"],
+                     font=("", UI_FONT, "bold"), relief="flat", bordercolor=THEME["ink"])
+        st.map("Treeview.Heading", background=[("active", THEME["ivory_sel"])])
+        st.map("Treeview",
+               background=[("selected", THEME["slate"])],
+               foreground=[("selected", THEME["ivory"])])
+        st.configure("Rack.Horizontal.TProgressbar", troughcolor="#364048", background=THEME["green"],
+                     bordercolor="#364048", lightcolor=THEME["green"], darkcolor=THEME["green"], thickness=10)
         self.option_add("*TCombobox*Listbox.font", "TkDefaultFont")
+        self.option_add("*TCombobox*Listbox.background", THEME["ivory"])
+        self.option_add("*TCombobox*Listbox.foreground", THEME["ink"])
+
+    def _slate_btn(self, parent, text, cmd, accent=False, state="normal"):
+        bg = THEME["vermilion"] if accent else THEME["slate_btn"]
+        abg = THEME["vermilion_hi"] if accent else THEME["slate_hover"]
+        fg = "#ffffff" if accent else THEME["ivory"]
+        b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=abg, activeforeground=fg,
+                      disabledforeground="#778087", relief="flat", bd=0, highlightthickness=1,
+                      highlightbackground=THEME["vermilion"] if accent else THEME["slate_line"],
+                      padx=16 if accent else 12, pady=7 if accent else 6, cursor="hand2",
+                      font=("", UI_FONT + (1 if accent else 0), "bold"), state=state)
+        return b
+
+    def _strip_btn(self, parent, text, cmd):
+        return tk.Button(parent, text=text, command=cmd, bg=THEME["ivory"], fg=THEME["ink"],
+                         activebackground=THEME["ivory_sel"], activeforeground=THEME["ink"],
+                         relief="flat", bd=0, highlightthickness=1, highlightbackground="#c2b9a5",
+                         padx=11, pady=5, cursor="hand2", font=("", UI_FONT, "bold"))
+
+    def _popup_menu(self, widget, entries):
+        m = tk.Menu(self, tearoff=0, bg=THEME["ivory"], fg=THEME["ink"],
+                    activebackground=THEME["slate"], activeforeground=THEME["ivory"])
+        for item in entries:
+            if item is None:
+                m.add_separator()
+            else:
+                m.add_command(label=item[0], command=item[1])
+        x = widget.winfo_rootx()
+        y = widget.winfo_rooty() + widget.winfo_height()
+        m.tk_popup(x, y)
 
     def _ui(self):
-        self.off_after = tk.BooleanVar(value=False)  # 인코딩이 다 끝나면 컴퓨터 끄기 (안전상 저장 안 함, 예약 창에서 켬)
-        top = ttk.Frame(self, padding=6)
-        top.pack(fill="x")
-        ttk.Button(top, text="폴더 스캔 (하위 포함)", command=self.add_folder).pack(side="left")
-        ttk.Button(top, text="파일 추가", command=self.add_files).pack(side="left", padx=4)
-        ttk.Button(top, text="목록 비우기", command=self.clear).pack(side="left")
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=8)
-        ttk.Button(top, text="전체 선택", command=lambda: self.set_all(True)).pack(side="left")
-        ttk.Button(top, text="전체 해제", command=lambda: self.set_all(False)).pack(side="left", padx=4)
-        ttk.Button(top, text="H.265 아닌 것만", command=self.select_non_hevc).pack(side="left")
-        ttk.Button(top, text="인코딩 안 한 것만", command=self.select_not_encoded).pack(side="left", padx=4)
-        ttk.Button(top, text="예약…", command=self.open_schedule).pack(side="right")
-        ttk.Button(top, text="잘못된 인코딩 결과 삭제", command=self.delete_bad).pack(side="right", padx=4)
-        ttk.Button(top, text="줄어든 원본 삭제", command=self.delete_originals).pack(side="right")
-
-        opt = ttk.LabelFrame(self, text="인코딩 설정 (전체 기본값)", padding=6)
-        opt.pack(fill="x", padx=6)
-        r1 = ttk.Frame(opt)
-        r1.pack(fill="x")
+        # 설정 변수 (설정 팝업·원격 웹과 공유)
+        self.off_after = tk.BooleanVar(value=False)
         self.enc = tk.StringVar(value="cpu")
-        for k, (name, _) in ENCODERS.items():
-            ttk.Radiobutton(r1, text=name, value=k, variable=self.enc,
-                            command=self.on_enc).pack(side="left", padx=8)
-        self.auto_del = tk.BooleanVar(value=True)
-        ttk.Checkbutton(r1, text="원본보다 커지면 결과 자동 삭제", variable=self.auto_del).pack(side="right", padx=8)
-        r2 = ttk.Frame(opt)
-        r2.pack(fill="x", pady=(4, 0))
-        ttk.Label(r2, text="품질값 (낮을수록 고화질·큰 용량):").pack(side="left", padx=(8, 0))
         self.qual = tk.IntVar(value=23)
-        ttk.Combobox(r2, textvariable=self.qual, values=list(range(16, 35)), width=4,
-                     state="readonly").pack(side="left", padx=6)
-        ttk.Label(r2, text="해상도:").pack(side="left", padx=(16, 0))
         self.res = tk.StringVar(value=RES_OPTIONS[0])
-        ttk.Combobox(r2, textvariable=self.res, values=list(RES_OPTIONS), width=7,
-                     state="readonly").pack(side="left", padx=6)
-        ttk.Label(r2, text="속도 프리셋:").pack(side="left", padx=(16, 0))
         self.preset = tk.StringVar(value="medium")
-        ttk.Combobox(r2, textvariable=self.preset, values=PRESETS, width=8,
-                     state="readonly").pack(side="left", padx=6)
-        ttk.Label(r2, text="동시 작업:").pack(side="left", padx=(16, 0))
         self.par = tk.IntVar(value=1)
-        ttk.Combobox(r2, textvariable=self.par, values=(1, 2), width=3, state="readonly").pack(side="left", padx=6)
+        self.merge_mode = tk.StringVar(value="keep_res")
+        self.auto_del = tk.BooleanVar(value=True)
+        self.remote_enabled = tk.BooleanVar(value=True)
+        self.remote_port = 8780
         self.par.trace_add("write", lambda *a: self.on_par())
+        for v in (self.enc, self.qual, self.res, self.preset, self.par, self.merge_mode, self.auto_del):
+            v.trace_add("write", lambda *a: (self._upd_cfg_summary(), self.sched_summary()))
 
-        # 줄마다 따로 설정: 고른 값을 '선택한 줄'(파랗게 누른 줄) 또는 '체크한 줄'에 한 번에 적용
-        ovf = ttk.LabelFrame(self, text="줄마다 따로 설정 (위 기본값과 다르게 할 파일만)", padding=6)
-        ovf.pack(fill="x", padx=6, pady=(4, 0))
+        # ---- 1행: 어두운 슬레이트 헤더 + 반전 예상 완료 시각 플레이트 + 핵심 실행 버튼 ----
+        head = tk.Frame(self, bg=THEME["slate"], padx=16, pady=12)
+        head.pack(fill="x")
+        tk.Label(head, text="JY_Encoder", bg=THEME["slate"], fg=THEME["ivory"],
+                 font=("", UI_FONT + 6, "bold")).pack(side="left", padx=(0, 14))
+        self.eta_plate = tk.Label(head, text="선택 없음", bg=THEME["ivory"], fg=THEME["ink"],
+                                  font=("", UI_FONT + 3, "bold"), padx=14, pady=5)
+        self.eta_plate.pack(side="left", padx=(0, 14))
+        self.sumlbl = tk.Label(head, text="폴더를 스캔하거나 파일을 추가하세요.", bg=THEME["slate"],
+                               fg=THEME["slate_muted"], font=("", UI_FONT))
+        self.sumlbl.pack(side="left")
+        self.btn_go = self._slate_btn(head, "인코딩 시작", self.start, accent=True)
+        self.btn_go.pack(side="right", padx=(8, 0))
+        self._slate_btn(head, "설정", self.open_settings).pack(side="right", padx=4)
+        self._slate_btn(head, "예약", self.open_schedule).pack(side="right", padx=4)
+        tk.Frame(self, bg=THEME["vermilion"], height=3).pack(fill="x")
+
+        # ---- 2행: 아이보리 압축 도구 띠 (선택▾ / 정리▾ / 현재 설정 요약 / 따로 설정 토글) ----
+        strip = tk.Frame(self, bg=THEME["ivory_strip"], padx=14, pady=8)
+        strip.pack(fill="x")
+        self._strip_btn(strip, "폴더", self.add_folder).pack(side="left", padx=(0, 6))
+        self._strip_btn(strip, "파일", self.add_files).pack(side="left", padx=(0, 6))
+        self._strip_btn(strip, "비우기", self.clear).pack(side="left", padx=(0, 10))
+        btn_sel = self._strip_btn(strip, "선택 ▾", lambda: self._popup_menu(btn_sel, [
+            ("전체 선택", lambda: self.set_all(True)),
+            ("전체 해제", lambda: self.set_all(False)),
+            None,
+            ("H.265 아닌 것만", self.select_non_hevc),
+            ("인코딩 안 한 것만", self.select_not_encoded),
+        ]))
+        btn_sel.pack(side="left", padx=(0, 6))
+        btn_clean = self._strip_btn(strip, "정리 ▾", lambda: self._popup_menu(btn_clean, [
+            ("줄어든 원본 삭제 (휴지통)", self.delete_originals),
+            ("잘못된 인코딩 결과 삭제", self.delete_bad),
+        ]))
+        btn_clean.pack(side="left", padx=(0, 6))
+
+        self.ov_open = False
+        self.btn_ov_toggle = self._strip_btn(strip, "▸ 따로 설정", self._toggle_ov_panel)
+        self.btn_ov_toggle.pack(side="right")
+        self.cfg_lbl = tk.Button(strip, text="", command=self.open_settings, bg=THEME["ivory_strip"],
+                                 fg=THEME["ink"], activebackground=THEME["ivory_sel"], activeforeground=THEME["ink"],
+                                 relief="flat", bd=0, padx=10, pady=4, cursor="hand2", font=("", UI_FONT, "bold"))
+        self.cfg_lbl.pack(side="right", padx=(0, 8))
+        tk.Frame(self, bg=THEME["ink"], height=1).pack(fill="x")
+
+        # ---- 접히는 패널: 줄마다 따로 설정 (평소 숨김) ----
+        self.ov_panel = tk.Frame(self, bg=THEME["ivory_sel"], padx=14, pady=8)
         KEEP = "위 설정 따름"
         self.ov_res = tk.StringVar(value=KEEP)
         self.ov_q = tk.StringVar(value=KEEP)
         self.ov_pre = tk.StringVar(value=KEEP)
-        ttk.Label(ovf, text="해상도").pack(side="left", padx=(8, 0))
-        ttk.Combobox(ovf, textvariable=self.ov_res, values=[KEEP] + list(RES_OPTIONS), width=11,
-                     state="readonly").pack(side="left", padx=6)
-        ttk.Label(ovf, text="품질").pack(side="left", padx=(10, 0))
-        ttk.Combobox(ovf, textvariable=self.ov_q, values=[KEEP] + [str(k) for k in range(16, 35)], width=11,
-                     state="readonly").pack(side="left", padx=6)
-        ttk.Label(ovf, text="속도").pack(side="left", padx=(10, 0))
-        ttk.Combobox(ovf, textvariable=self.ov_pre, values=[KEEP] + list(PRESETS), width=11,
-                     state="readonly").pack(side="left", padx=6)
-        ttk.Button(ovf, text="선택한 줄에 적용", command=lambda: self.apply_ov(False)).pack(side="left", padx=(12, 4))
-        ttk.Button(ovf, text="체크한 줄 전부에 적용", command=lambda: self.apply_ov(True)).pack(side="left", padx=4)
-        ttk.Button(ovf, text="따로 설정 모두 지우기", command=self.clear_ov).pack(side="left", padx=4)
+        tk.Label(self.ov_panel, text="줄마다 따로:", bg=THEME["ivory_sel"], fg=THEME["ink"],
+                 font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 8))
+        tk.Label(self.ov_panel, text="해상도", bg=THEME["ivory_sel"], fg=THEME["ink"]).pack(side="left")
+        ttk.Combobox(self.ov_panel, textvariable=self.ov_res, values=[KEEP] + list(RES_OPTIONS), width=11,
+                     state="readonly").pack(side="left", padx=(4, 10))
+        tk.Label(self.ov_panel, text="품질", bg=THEME["ivory_sel"], fg=THEME["ink"]).pack(side="left")
+        ttk.Combobox(self.ov_panel, textvariable=self.ov_q, values=[KEEP] + [str(k) for k in range(16, 35)], width=10,
+                     state="readonly").pack(side="left", padx=(4, 10))
+        tk.Label(self.ov_panel, text="속도", bg=THEME["ivory_sel"], fg=THEME["ink"]).pack(side="left")
+        ttk.Combobox(self.ov_panel, textvariable=self.ov_pre, values=[KEEP] + list(PRESETS), width=10,
+                     state="readonly").pack(side="left", padx=(4, 12))
+        self._strip_btn(self.ov_panel, "선택한 줄 적용", lambda: self.apply_ov(False)).pack(side="left", padx=4)
+        self._strip_btn(self.ov_panel, "체크한 줄 적용", lambda: self.apply_ov(True)).pack(side="left", padx=4)
+        self._strip_btn(self.ov_panel, "모두 지우기", self.clear_ov).pack(side="left", padx=4)
         self._ov_keep = KEEP
 
-        cols = ("sel", "merge", "name", "mtime", "codec", "bitrate", "res", "size", "outsize", "ratio", "status")
-        heads = ("선택", "합치기", "파일 (폴더)", "수정한 날짜", "코덱", "비트레이트", "해상도 (따로 설정)", "원본 크기", "결과 크기", "감소율", "상태")
-        widths = (60, 70, 420, 150, 70, 110, 200, 100, 100, 100, 330)
-        self.tree = ttk.Treeview(self, columns=cols, show="headings", selectmode="extended")
+        # ---- 하단: 슬레이트 진행·제어 바 (목록보다 먼저 pack 해야 창 축소 시 안 잘림) ----
+        bottom = tk.Frame(self, bg=THEME["slate"], padx=16, pady=10)
+        bottom.pack(side="bottom", fill="x")
+        self.pb = ttk.Progressbar(bottom, maximum=100, style="Rack.Horizontal.TProgressbar")
+        self.pb.pack(fill="x", pady=(0, 8))
+        row = tk.Frame(bottom, bg=THEME["slate"])
+        row.pack(fill="x")
+        self.msg = tk.Label(row, text="폴더를 스캔하거나 파일을 추가하세요.", bg=THEME["slate"],
+                            fg=THEME["ivory"], font=("", UI_FONT))
+        self.msg.pack(side="left")
+        self.sdlbl = tk.Label(row, text="", bg=THEME["slate"], fg="#f5b895", font=("", UI_FONT, "bold"))
+        self.sdlbl.pack(side="left", padx=16)
+        self.btn_stop = self._slate_btn(row, "중지", self.stop, state="disabled")
+        self.btn_stop.pack(side="right")
+        self.btn_pause = self._slate_btn(row, "일시정지", self.toggle_pause, state="disabled")
+        self.btn_pause.pack(side="right", padx=6)
+        self.btn_rm_pending = self._slate_btn(row, "대기 제거", self.remove_pending, state="disabled")
+        self.btn_rm_pending.pack(side="right", padx=6)
+
+        # ---- 가운데: 넓은 아이보리 파일 표 ----
+        self.table_wrap = tk.Frame(self, bg=THEME["ivory"], padx=12, pady=6)
+        self.table_wrap.pack(fill="both", expand=True)
+        cols = ("sel", "merge", "name", "dur", "mtime", "codec", "bitrate", "res", "size", "outsize", "ratio", "status")
+        heads = ("선택", "합침", "파일 (폴더)", "재생시간", "수정한 날짜", "코덱", "비트레이트", "해상도", "원본", "결과", "감소", "상태")
+        widths = (56, 62, 360, 92, 136, 66, 98, 170, 92, 92, 82, 260)
+        self.tree = ttk.Treeview(self.table_wrap, columns=cols, show="headings", selectmode="extended")
         for c, h, w in zip(cols, heads, widths):
             self.tree.heading(c, text=h, command=lambda c=c: self.sort_by(c))
             self.tree.column(c, width=w, anchor="w" if c in ("name", "status") else "center",
                              stretch=(c == "name"))
-        # 체크한 줄은 한 줄 전체를 음영으로 (왼쪽 체크와 오른쪽 결과를 한눈에 대조). 선택(클릭) 색은 그대로 우선
-        st = ttk.Style()
-        st.map("Treeview", background=[e for e in st.map("Treeview", query_opt="background") if e[:2] != ("!disabled", "!selected")],
-               foreground=[e for e in st.map("Treeview", query_opt="foreground") if e[:2] != ("!disabled", "!selected")])
-        self.tree.tag_configure("checked", background="#d6e8ff")
-        self.tree.tag_configure("bad", foreground="#c00000")
-        sb = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        self.tree.tag_configure("checked", background=THEME["ivory_sel"])
+        self.tree.tag_configure("done", foreground=THEME["green"])
+        self.tree.tag_configure("bad", foreground=THEME["vermilion"])
+        sb = ttk.Scrollbar(self.table_wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
-        sb.pack(side="left", fill="y", pady=6)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
         self.tree.bind("<Button-1>", self.on_click)
         self.tree.bind("<Double-1>", lambda e: "break")
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
         self.tree.bind("<Button-3>", self.on_rclick)
 
-        bottom = ttk.Frame(self, padding=6)
-        bottom.pack(side="bottom", fill="x", before=self.tree)
-        self.sumlbl = ttk.Label(bottom, text="", font=("", UI_FONT, "bold"))
-        self.sumlbl.pack(fill="x", pady=(0, 4))
-        for v in (self.enc, self.preset):
-            v.trace_add("write", lambda *a: self.sched_summary())
-        self.pb = ttk.Progressbar(bottom, maximum=100)
-        self.pb.pack(fill="x")
-        row = ttk.Frame(bottom)
-        row.pack(fill="x", pady=(4, 0))
-        self.msg = ttk.Label(row, text="폴더를 스캔하거나 파일을 추가하세요.")
-        self.msg.pack(side="left")
-        self.sdlbl = ttk.Label(row, text="", foreground="#b00020")
-        self.sdlbl.pack(side="left", padx=16)
-        self.btn_stop = ttk.Button(row, text="중지", command=self.stop, state="disabled")
-        self.btn_stop.pack(side="right")
-        self.btn_pause = ttk.Button(row, text="일시정지", command=self.toggle_pause, state="disabled")
-        self.btn_pause.pack(side="right", padx=6)
-        self.btn_rm_pending = ttk.Button(row, text="대기 항목 모두 제거", command=self.remove_pending,
-                                         state="disabled")
-        self.btn_rm_pending.pack(side="right", padx=6)
-        self.btn_go = ttk.Button(row, text="선택 항목 인코딩 시작", command=self.start, style="Go.TButton")
-        self.btn_go.pack(side="right", padx=6)
+    def _toggle_ov_panel(self):
+        self.ov_open = not self.ov_open
+        if self.ov_open:
+            self.ov_panel.pack(fill="x", before=self.table_wrap)
+            self.btn_ov_toggle.config(text="▾ 따로 설정")
+        else:
+            self.ov_panel.pack_forget()
+            self.btn_ov_toggle.config(text="▸ 따로 설정")
+
+    def _upd_cfg_summary(self):
+        if not hasattr(self, "cfg_lbl"):
+            return
+        enc_short = ENCODERS.get(self.enc.get(), ("CPU", 23))[0].split()[0]
+        mm = MERGE_MODE_SHORT.get(self.merge_mode.get(), "원본유지·MKV")
+        txt = f"{enc_short} · Q{self.qual.get()} · {self.res.get()} · {self.preset.get()} · 동시{self.par.get()} · 합침:{mm}"
+        self.cfg_lbl.config(text=txt)
+
+    def open_settings(self):
+        """인코딩 설정 + 합치기 방식 + 폰 원격 웹 설정 팝업."""
+        if getattr(self, "_cfg_win", None) and self._cfg_win.winfo_exists():
+            self._cfg_win.lift()
+            return
+        w = self._cfg_win = tk.Toplevel(self)
+        w.title("인코딩 설정")
+        w.transient(self)
+        w.configure(bg=THEME["ivory"])
+        w.geometry("680x560")
+
+        hdr = tk.Frame(w, bg=THEME["slate"], padx=18, pady=12)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="인코딩 · 합치기 · 원격 설정", bg=THEME["slate"], fg=THEME["ivory"],
+                 font=("", UI_FONT + 3, "bold")).pack(side="left")
+        tk.Frame(w, bg=THEME["vermilion"], height=3).pack(fill="x")
+
+        body = tk.Frame(w, bg=THEME["ivory"], padx=20, pady=14)
+        body.pack(fill="both", expand=True)
+
+        def row(label):
+            f = tk.Frame(body, bg=THEME["ivory"])
+            f.pack(fill="x", pady=7)
+            tk.Label(f, text=label, width=13, anchor="w", bg=THEME["ivory"], fg=THEME["ink"],
+                     font=("", UI_FONT, "bold")).pack(side="left")
+            return f
+
+        # 인코더 드롭다운
+        enc_labels = {k: v[0] for k, v in ENCODERS.items()}
+        enc_rev = {v: k for k, v in enc_labels.items()}
+        enc_disp = tk.StringVar(value=enc_labels.get(self.enc.get(), enc_labels["cpu"]))
+        r_enc = row("인코더")
+        cb_enc = ttk.Combobox(r_enc, textvariable=enc_disp, values=list(enc_labels.values()), width=26, state="readonly")
+        cb_enc.pack(side="left")
+
+        def on_enc_pick(*_):
+            k = enc_rev.get(enc_disp.get())
+            if k and k != self.enc.get():
+                self.enc.set(k)
+                self.on_enc()
+                self._save_settings()
+        cb_enc.bind("<<ComboboxSelected>>", on_enc_pick)
+
+        # 품질 / 해상도
+        r_q = row("품질 / 해상도")
+        ttk.Combobox(r_q, textvariable=self.qual, values=list(range(16, 35)), width=5, state="readonly").pack(side="left")
+        tk.Label(r_q, text=" (낮을수록 고화질)     해상도:", bg=THEME["ivory"], fg=THEME["muted"]).pack(side="left")
+        ttk.Combobox(r_q, textvariable=self.res, values=list(RES_OPTIONS), width=8, state="readonly").pack(side="left", padx=6)
+
+        # 속도 / 동시 작업
+        r_p = row("속도 / 동시")
+        ttk.Combobox(r_p, textvariable=self.preset, values=PRESETS, width=10, state="readonly").pack(side="left")
+        tk.Label(r_p, text="     동시 작업:", bg=THEME["ivory"], fg=THEME["muted"]).pack(side="left")
+        ttk.Combobox(r_p, textvariable=self.par, values=(1, 2), width=4, state="readonly").pack(side="left", padx=6)
+
+        # 합치기 방식 3종
+        mm_rev = {v: k for k, v in MERGE_MODES.items()}
+        mm_disp = tk.StringVar(value=MERGE_MODES.get(self.merge_mode.get(), MERGE_MODES["keep_res"]))
+        r_m = row("합치기 방식")
+        cb_m = ttk.Combobox(r_m, textvariable=mm_disp, values=list(MERGE_MODES.values()), width=30, state="readonly")
+        cb_m.pack(side="left")
+        mm_desc = tk.Label(body, text=MERGE_MODE_DESC.get(self.merge_mode.get(), ""), bg=THEME["ivory"],
+                           fg=THEME["green"], anchor="w", justify="left", wraplength=620, font=("", UI_FONT - 1))
+        mm_desc.pack(fill="x", padx=(125, 0), pady=(0, 8))
+
+        def on_mm_pick(*_):
+            k = mm_rev.get(mm_disp.get())
+            if k:
+                self.merge_mode.set(k)
+                mm_desc.config(text=MERGE_MODE_DESC.get(k, ""))
+                self._save_settings()
+        cb_m.bind("<<ComboboxSelected>>", on_mm_pick)
+
+        ttk.Checkbutton(body, text="원본보다 커지면 결과 자동 삭제 (단순 합치기에는 적용 안 함)",
+                        variable=self.auto_del, command=self._save_settings).pack(anchor="w", pady=(6, 10))
+
+        # 폰 원격 웹 정보
+        tk.Frame(body, bg=THEME["ivory_line"], height=1).pack(fill="x", pady=8)
+        r_rem = row("폰 원격 웹")
+        ttk.Checkbutton(r_rem, text=f"원격 웹 켜기 (포트 {self.remote_port})", variable=self.remote_enabled,
+                        command=self._toggle_remote_server).pack(side="left")
+        urls = getattr(self, "remote_urls", [])
+        url_txt = "접속 주소: " + ("  /  ".join(urls) if urls else "꺼져 있음")
+        self._cfg_url_lbl = tk.Label(body, text=url_txt, bg=THEME["ivory_strip"], fg=THEME["ink"],
+                                     padx=10, pady=6, anchor="w")
+        self._cfg_url_lbl.pack(fill="x", pady=(4, 10))
+
+        ft = tk.Frame(w, bg=THEME["ivory_strip"], padx=18, pady=10)
+        ft.pack(fill="x", side="bottom")
+        self._slate_btn(ft, "닫기", lambda: (self._save_settings(), w.destroy()), accent=True).pack(side="right")
+
+    def _toggle_remote_server(self):
+        self._save_settings()
+        if hasattr(self, "_apply_remote_state"):
+            self._apply_remote_state()
+        if getattr(self, "_cfg_url_lbl", None) and self._cfg_url_lbl.winfo_exists():
+            urls = getattr(self, "remote_urls", [])
+            self._cfg_url_lbl.config(text="접속 주소: " + ("  /  ".join(urls) if urls else "꺼져 있음"))
 
     def on_enc(self):
         self.qual.set(ENCODERS[self.enc.get()][1])
@@ -699,29 +1294,18 @@ class App(tk.Tk):
             self._sum_pending = True
             self.after(200, self.update_summary)
 
+    def current_eta(self):
+        sel = [it for it in self.items.values() if it["checked"]]
+        start_ts = None if self.encoding else next_start_schedule(self.sched, self.favs)
+        return calc_eta(sel, self.speed.get(self._speed_key()), par=self.par.get(), start_ts=start_ts)
+
     def update_summary(self):
         """선택된(아직 안 끝난) 항목의 총 재생시간 / 예상 인코딩 시간 / 예상 완료 시각."""
         self._sum_pending = False
-        sel = [it for it in self.items.values() if it["checked"]]
-        if not sel:
-            self.sumlbl.config(text="선택된 항목 없음")
-            return
-        dur = sum(it["info"]["duration"] for it in sel)
-        # 작업량 = 재생시간 x 픽셀수 (해상도가 클수록 오래 걸리므로). 진행 중인 파일은 남은 비율만
-        work = sum(it["info"]["duration"] * pixels(it["info"]["res"]) * (1 - it.get("pct", 0) / 100)
-                   for it in sel)
-        text = f"선택 {len(sel)}개  |  전체 재생시간 {fmt_dur(dur)}"
-        sp = self.speed.get(self._speed_key())
-        if sp:
-            secs = work / (sp * (2 if self.par.get() == 2 else 1))
-            end = datetime.datetime.now() + datetime.timedelta(seconds=secs)
-            wd = "월화수목금토일"[end.weekday()]
-            ampm = "오전" if end.hour < 12 else "오후"
-            text += (f"  |  예상 인코딩 시간 {fmt_dur(secs)}"
-                     f"  |  예상 완료 {end.month}/{end.day}({wd}) {ampm} {end.hour % 12 or 12}:{end.minute:02d}")
-        else:
-            text += "  |  예상 시간: 이 인코더/프리셋 첫 인코딩 후 계산됩니다 (속도를 측정해 저장)"
-        self.sumlbl.config(text=text)
+        eta = self.current_eta()
+        self.sumlbl.config(text=eta["detail"])
+        if hasattr(self, "eta_plate"):
+            self.eta_plate.config(text=eta["headline"])
 
     # ---------- 설정 ----------
     def _load_settings(self):
@@ -745,6 +1329,12 @@ class App(tk.Tk):
                 self.preset.set(s["preset"])
             if s.get("par") in (1, 2):
                 self.par.set(s["par"])
+            if s.get("merge_mode") in MERGE_MODES:
+                self.merge_mode.set(s["merge_mode"])
+            if "remote_enabled" in s:
+                self.remote_enabled.set(bool(s["remote_enabled"]))
+            if isinstance(s.get("remote_port"), int) and 1024 <= s["remote_port"] <= 65535:
+                self.remote_port = s["remote_port"]
             self.favs = [f for f in s.get("favs", []) if isinstance(f, dict) and parse_clock(f.get("time", ""))]
             for f in self.favs:
                 f["next"] = self._fav_next(f) if f.get("on") else None
@@ -756,6 +1346,8 @@ class App(tk.Tk):
             with open(SETTINGS, "w", encoding="utf-8") as f:
                 json.dump({"enc": self.enc.get(), "q": self.qual.get(), "res": self.res.get(),
                            "preset": self.preset.get(), "par": self.par.get(),
+                           "merge_mode": self.merge_mode.get(),
+                           "remote_enabled": self.remote_enabled.get(), "remote_port": self.remote_port,
                            "speed": self.speed, "bigger": self.bigger, "merges": self.merges,
                            "auto_del": self.auto_del.get(),
                            "favs": [{k: v for k, v in x.items() if k != "next"} for x in self.favs]},
@@ -830,15 +1422,17 @@ class App(tk.Tk):
             ratio = f"-{100 - ov[0] / ov[1] * 100:.0f}%" if ov[0] < ov[1] else f"+{ov[0] / ov[1] * 100 - 100:.0f}%"
         else:
             ratio = ""
-        return ("☑" if it["checked"] else "☐", str(it["merge"]) if it.get("merge") else "☐", it["label"], it.get("mtime", ""), i["codec"], fmt_rate(i["bitrate"]),
+        return ("●" if it["checked"] else "○", merge_badge(it.get("merge")), it["label"],
+                fmt_len(i["duration"]), it.get("mtime", ""), i["codec"], fmt_rate(i["bitrate"]),
                 i["res"] + "".join(t for t in (f" → {it['res_ov']}" if it.get("res_ov") else "",
                                               f" · 품질{it['q_ov']}" if it.get("q_ov") else "",
-                                              f" · {it['pre_ov']}" if it.get("pre_ov") else "") if t), fmt_size(i["size"]), fmt_size(ov[0]) if ov else "",
-                ratio, it["status"])
+                                              f" · {it['pre_ov']}" if it.get("pre_ov") else "") if t),
+                fmt_size(i["size"]), fmt_size(ov[0]) if ov else "", ratio, it["status"])
 
     def refresh(self, iid):
         it = self.items[iid]
-        tags = (("checked",) if it["checked"] else ()) + (("bad",) if it.get("bad") else ())
+        is_done = not it.get("bad") and (it["status"].startswith(("완료", "합침 완료", "단순 합침", "합쳐서 인코딩됨", "결과 있음")))
+        tags = (("checked",) if it["checked"] else ()) + (("bad",) if it.get("bad") else (("done",) if is_done else ()))
         self.tree.item(iid, values=self._row_values(it), tags=tags)
         self.sched_summary()
 
@@ -1081,9 +1675,9 @@ class App(tk.Tk):
             i = it["info"]
             ov = out_view(it)
             return {"sel": it["checked"], "merge": it.get("merge") or 0, "name": it["label"].lower(),
-                    "mtime": it.get("mtime_ts", 0), "codec": i["codec"], "bitrate": i["bitrate"], "res": i["res"], "size": i["size"],
-                    "outsize": ov[0] if ov else 0, "ratio": ov[0] / ov[1] if ov else 9,
-                    "status": it["status"]}[col]
+                    "dur": i["duration"], "mtime": it.get("mtime_ts", 0), "codec": i["codec"], "bitrate": i["bitrate"],
+                    "res": i["res"], "size": i["size"], "outsize": ov[0] if ov else 0,
+                    "ratio": ov[0] / ov[1] if ov else 9, "status": it["status"]}[col]
 
         rev = self.sort_rev[col] = not self.sort_rev.get(col, True)
         for n, iid in enumerate(sorted(self.items, key=key, reverse=rev)):
@@ -1096,10 +1690,16 @@ class App(tk.Tk):
         ext = ext if ext.lower() in (".mp4", ".mkv") else ".mkv"
         return os.path.join(d, PREFIX + base + ext)
 
-    def merge_path(self, its):
+    def merge_path(self, its, mode=None):
+        if mode is None:
+            mode = self.merge_mode.get() if hasattr(self, "merge_mode") else "keep_res"
         d, name = os.path.split(its[0]["path"])
         base, ext = os.path.splitext(name)
         ext = ext if ext.lower() in (".mp4", ".mkv") else ".mkv"
+        if mode == "keep_res":
+            return os.path.join(d, f"{PREFIX}합침_{base}_외{len(its) - 1}개.mkv")
+        if mode == "copy":
+            return os.path.join(d, f"합침_{base}_외{len(its) - 1}개{ext}")
         return os.path.join(d, f"{PREFIX}합침_{base}_외{len(its) - 1}개{ext}")
 
     def start(self, auto=False):
@@ -1163,21 +1763,34 @@ class App(tk.Tk):
                 else:
                     jobs.append([i])
         elif groups:
+            mmode = self.merge_mode.get()
             blocks = []
             for g, ids in sorted(groups.items()):
                 its = [self.items[i] for i in ids]
                 lines = "\n".join(f"   {n}. {it['label']}" for n, it in enumerate(its[:8], 1))
                 more = f"\n   … 외 {len(its) - 8}개" if len(its) > 8 else ""
-                res = sorted({it["info"]["res"] for it in its})
-                warn = (f"\n   ※ 해상도가 다름 ({', '.join(res)}) → 첫 영상 {its[0]['info']['res']} 기준, 남는 곳은 검은 여백"
-                        if len(res) > 1 else "")
-                blocks.append(f"[묶음 {g}] {len(its)}개 → {os.path.basename(self.merge_path(its))}\n{lines}{more}{warn}")
+                warn = ""
+                if mmode == "copy":
+                    cw = check_copy_compat([(it["path"], it["info"]) for it in its])
+                    if cw:
+                        warn = "\n   ⚠ 단순 합치기 주의: " + " · ".join(cw) + "\n   (재생 중 깨지거나 소리가 어긋날 수 있습니다)"
+                elif mmode == "max_res":
+                    res = sorted({it["info"]["res"] for it in its})
+                    if len(res) > 1:
+                        best_res = max((it["info"]["res"] for it in its), key=pixels)
+                        warn = f"\n   ※ 해상도가 다름 ({', '.join(res)}) → 가장 큰 {best_res} 기준, 남는 곳은 검은 여백"
+                blocks.append(f"[묶음 {g}] {len(its)}개 → {os.path.basename(self.merge_path(its, mmode))}\n{lines}{more}{warn}")
             n_single = len(todo) - sum(len(v) for v in groups.values())
+            if mmode == "copy":
+                note = "(재인코딩 없이 그대로 이어 붙입니다 · 원본 자동 삭제/원본 정리 대상 제외)"
+            elif mmode == "keep_res":
+                note = "(각 영상 원래 해상도 그대로 인코딩 후 MKV 로 합칩니다 · JYPlayer 등 PC 플레이어용)"
+            else:
+                note = "(합치면 자막/챕터는 버려지고 음성은 AAC 로 다시 인코딩됩니다)"
             if not messagebox.askokcancel(
                     "합치기",
-                    f"합치기 묶음 {len(groups)}개를 각각 파일 1개로 이어 붙여 인코딩합니다.\n\n" + "\n\n".join(blocks)
-                    + f"\n\n나머지 {n_single}개는 각각 따로 인코딩합니다.\n"
-                    f"(합치면 자막/챕터는 버려지고 음성은 AAC로 다시 인코딩됩니다)"):
+                    f"합치기 방식: {MERGE_MODES[mmode]}\n합치기 묶음 {len(groups)}개를 각각 파일 1개로 이어 붙입니다.\n\n"
+                    + "\n\n".join(blocks) + f"\n\n나머지 {n_single}개는 각각 따로 인코딩합니다.\n{note}"):
                 return
             jobs, placed = [], set()
             for i in todo:
@@ -1205,7 +1818,7 @@ class App(tk.Tk):
         self.btn_pause.config(state="normal", text="일시정지")
         self.btn_rm_pending.config(state="normal")
         self.run_args = (self.enc.get(), self.qual.get(), self.preset.get(), self.auto_del.get(),
-                         RES_SHORT.get(self.res.get(), 0))
+                         RES_SHORT.get(self.res.get(), 0), self.merge_mode.get())
         self.paused = False
         self.n_started = self.n_finished = self.n_ok = 0
         self.job_pct = {}
@@ -1257,7 +1870,7 @@ class App(tk.Tk):
         self.btn_pause.config(text="재개" if on else "일시정지")
         self.msg.config(text="일시정지됨 (재개를 누르거나 예약된 시각에 이어 갑니다)" if on else "재개")
 
-    def _worker(self, enc, qv, pre, auto_del, hmax=0):
+    def _worker(self, enc, qv, pre, auto_del, hmax=0, mmode="keep_res"):
         while True:
             while self.paused and not self.stop_flag:  # 일시정지 중에는 새 작업을 시작하지 않음
                 time.sleep(0.3)
@@ -1272,7 +1885,7 @@ class App(tk.Tk):
                 n = self.n_started
                 total = n + len(self.queue)
                 self.cur_job = self.cur_job + iids
-            ok = self._do_job(iids, n, total, enc, qv, pre, auto_del, hmax)
+            ok = self._do_job(iids, n, total, enc, qv, pre, auto_del, hmax, mmode)
             with self.qlock:
                 self.cur_job = [i for i in self.cur_job if i not in iids]
                 self.job_pct.pop(iids[0], None)
@@ -1289,58 +1902,25 @@ class App(tk.Tk):
             self.cur_job = []
             self.q.put(("done", self.n_ok, self.n_started))
 
-    def _do_job(self, iids, n, total, enc, qv, pre, auto_del, hmax=0):
-        """작업 하나(파일 1개 또는 합치기 묶음)를 인코딩. 성공(결과 유지)하면 True."""
-        its = [self.items[i] for i in iids]
-        merge = len(iids) > 1
-        infos = [it["info"] for it in its]
-        duration = sum(i["duration"] for i in infos)
-        orig_size = sum(i["size"] for i in infos)
-
-        def status(text):
-            for i in iids:
-                self.q.put(("status", i, text))
-
-        if merge:
-            dst = self.merge_path(its)
-            name = f"합치기 {len(its)}개 → {os.path.basename(dst)}"
-        else:
-            dst = self.out_path(its[0]["path"])
-            name = os.path.basename(its[0]["path"])
-        status("합치는 중 0%" if merge else "인코딩 중 0%")
-        self.q.put(("msg", f"[{n}/{total}] {name}"))
-        if os.path.exists(dst):
-            status("건너뜀 (결과 파일 있음)")
-            return False
-        part = dst + ".part" + os.path.splitext(dst)[1]
-        if merge:
-            cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
-        else:
-            ov = its[0].get("res_ov")
-            qv = its[0].get("q_ov") or qv
-            pre = its[0].get("pre_ov") or pre
-            cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0],
-                            RES_SHORT[ov] if ov in RES_SHORT else hmax)
+    def _run_ffmpeg(self, cmd, iids, merge, duration, base_sec=0.0):
+        """ffmpeg 명령 하나를 실행하며 진행률을 보고한다. (rc, tail_lines) 반환."""
         tail = []
-        ok = False
         proc = None
-        t0 = time.time()
-        pause0 = self.pause_acc
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     creationflags=NOWIN)
             with self.plock:
                 self.procs.add(proc)
-                if self.paused:  # 일시정지 중에 막 시작한 것도 바로 멈춤
+                if self.paused:
                     suspend_proc(proc, True)
             for raw in proc.stdout:
                 line = raw.decode("utf-8", "replace").strip()
                 if line.startswith("out_time_us=") and duration:
                     try:
-                        pct = min(99, int(line[12:]) / 1e6 / duration * 100)
+                        pct = min(99, (base_sec + int(line[12:]) / 1e6) / duration * 100)
                     except ValueError:
                         continue
-                    with self.qlock:  # 인코딩 중 추가/제거된 만큼 전체 개수가 바뀜
+                    with self.qlock:
                         self.job_pct[iids[0]] = pct
                         cnt = self.n_finished + len(self.job_pct) + len(self.queue)
                         allp = (self.n_finished + sum(self.job_pct.values()) / 100) / max(1, cnt) * 100
@@ -1355,6 +1935,81 @@ class App(tk.Tk):
             if proc is not None:
                 with self.plock:
                     self.procs.discard(proc)
+        return rc, tail
+
+    def _do_job(self, iids, n, total, enc, qv, pre, auto_del, hmax=0, mmode="keep_res"):
+        """작업 하나(파일 1개 또는 합치기 묶음)를 인코딩. 성공(결과 유지)하면 True."""
+        its = [self.items[i] for i in iids]
+        merge = len(iids) > 1
+        infos = [it["info"] for it in its]
+        duration = sum(i["duration"] for i in infos)
+        orig_size = sum(i["size"] for i in infos)
+
+        def status(text):
+            for i in iids:
+                self.q.put(("status", i, text))
+
+        if merge:
+            dst = self.merge_path(its, mmode)
+            name = f"합치기 {len(its)}개 → {os.path.basename(dst)}"
+        else:
+            dst = self.out_path(its[0]["path"])
+            name = os.path.basename(its[0]["path"])
+        status("합치는 중 0%" if merge else "인코딩 중 0%")
+        self.q.put(("msg", f"[{n}/{total}] {name}"))
+        if os.path.exists(dst):
+            status("건너뜀 (결과 파일 있음)")
+            return False
+        part = dst + ".part" + os.path.splitext(dst)[1]
+        is_copy = merge and mmode == "copy"
+        temps = []
+        tail = []
+        ok = False
+        t0 = time.time()
+        pause0 = self.pause_acc
+        try:
+            if merge and mmode == "copy":
+                lp = dst + ".part_list.txt"
+                temps.append(lp)
+                write_concat_list([it["path"] for it in its], lp)
+                rc, tail = self._run_ffmpeg(build_copy_merge_cmd(lp, part), iids, True, duration)
+            elif merge and mmode == "keep_res":
+                any_audio = any(i.get("audio", True) for i in infos)
+                any_ten = any(i.get("tenbit", False) for i in infos)
+                segs = []
+                done_sec = 0.0
+                rc = 0
+                for k, it in enumerate(its):
+                    if self.stop_flag:
+                        rc = -1
+                        break
+                    seg = f"{dst}.part_seg_{k}.mkv"
+                    segs.append(seg)
+                    temps.append(seg)
+                    scmd = build_keep_res_seg_cmd(it["path"], seg, enc, qv, pre, it["info"],
+                                                  any_audio, hmax, tenbit=any_ten)
+                    rc, tail = self._run_ffmpeg(scmd, iids, True, duration, base_sec=done_sec)
+                    if rc != 0 or self.stop_flag:
+                        break
+                    done_sec += it["info"].get("duration", 0)
+                if rc == 0 and not self.stop_flag:
+                    lp = dst + ".part_list.txt"
+                    temps.append(lp)
+                    write_concat_list(segs, lp)
+                    rc, tail = self._run_ffmpeg(build_copy_merge_cmd(lp, part), iids, True, duration)
+            elif merge:
+                cmd = build_merge_cmd([(it["path"], it["info"]) for it in its], part, enc, qv, pre, hmax)
+                rc, tail = self._run_ffmpeg(cmd, iids, True, duration)
+            else:
+                ov = its[0].get("res_ov")
+                qv = its[0].get("q_ov") or qv
+                pre = its[0].get("pre_ov") or pre
+                cmd = build_cmd(its[0]["path"], part, enc, qv, pre, infos[0],
+                                RES_SHORT[ov] if ov in RES_SHORT else hmax)
+                rc, tail = self._run_ffmpeg(cmd, iids, False, duration)
+        finally:
+            for tp in temps:
+                self._rm(tp)
         if self.stop_flag:
             self._rm(part)
             status("중지됨")
@@ -1366,7 +2021,7 @@ class App(tk.Tk):
             except Exception:
                 pass
             el = time.time() - t0 - (self.pause_acc - pause0)  # 일시정지로 쉰 시간은 뺌
-            if el > 3 and duration:  # 너무 짧은 파일은 오차가 커서 제외
+            if not is_copy and el > 3 and duration:  # 단순 합치기는 인코딩 속도 통계에 섞지 않음
                 self.q.put(("speed", f"{enc}|{pre}" + ("|x2" if self.workers >= 2 else ""),
                             sum(i["duration"] * pixels(i["res"]) for i in infos) / el))
             new = os.path.getsize(dst)
@@ -1378,6 +2033,10 @@ class App(tk.Tk):
                 if odur < 0 or (src_d and abs(odur - src_d) > LEN_TOL):
                     self.q.put(("out", iids[0], dst, odur))
                     return False
+            if is_copy:
+                self.q.put(("mout", iids, dst, new, orig_size, duration, True))
+                status("단순 합침 완료")
+                return True
             if new >= orig_size:  # 원본보다 커지면 인코딩 의미가 없음
                 pct = new / orig_size * 100 - 100
                 if auto_del and delete_file(dst):
@@ -1390,7 +2049,7 @@ class App(tk.Tk):
                 status(f"커짐 (+{pct:.0f}%) 결과 삭제 권장")
                 return True
             if merge:
-                self.q.put(("mout", iids, dst, new, orig_size, duration))
+                self.q.put(("mout", iids, dst, new, orig_size, duration, False))
                 status(f"합침 완료 (-{100 - new / orig_size * 100:.0f}%)")
             else:
                 self.q.put(("out", iids[0], dst, odur))
@@ -1422,10 +2081,10 @@ class App(tk.Tk):
         it["bigger"] = rec
         self._save_settings()
 
-    def _set_merge(self, iids, out, out_size, orig_size, dur, status=None):
+    def _set_merge(self, iids, out, out_size, orig_size, dur, status=None, is_copy=False):
         """합친 결과를 멤버 항목들에 연결하고 설정에 기록한다 (새로 합쳤을 때 / 예전 결과를 찾았을 때 공용)."""
         paths = [self.items[i]["path"] for i in iids]
-        rec = {"members": [], "size": out_size, "orig_size": orig_size, "orig_dur": dur}
+        rec = {"members": [], "size": out_size, "orig_size": orig_size, "orig_dur": dur, "copy": bool(is_copy)}
         for pth in paths:
             try:
                 st = os.stat(pth)
@@ -1436,7 +2095,8 @@ class App(tk.Tk):
         self._save_settings()
         for iid in iids:
             it = self.items[iid]
-            it["mout"] = {"path": out, "size": out_size, "orig_size": orig_size, "orig_dur": dur, "members": paths}
+            it["mout"] = {"path": out, "size": out_size, "orig_size": orig_size, "orig_dur": dur,
+                          "members": paths, "copy": bool(is_copy)}
             it["checked"] = False
             if status:
                 it["status"] = status
@@ -1486,7 +2146,7 @@ class App(tk.Tk):
             except OSError:
                 continue
             return {"path": out, "size": r["size"], "orig_size": r["orig_size"], "orig_dur": r["orig_dur"],
-                    "members": [x["path"] for x in r["members"]]}
+                    "members": [x["path"] for x in r["members"]], "copy": bool(r.get("copy", False))}
         return None
 
     def _was_bigger(self, path):
@@ -1517,7 +2177,9 @@ class App(tk.Tk):
                 m = it["mout"]
                 if m["path"] not in merged_ok:
                     mi = probe(m["path"]) if os.path.exists(m["path"]) else None
-                    if m["size"] >= m["orig_size"]:
+                    if m.get("copy"):
+                        merged_ok[m["path"]] = "단순 합치기(원본 보호)"
+                    elif m["size"] >= m["orig_size"]:
                         merged_ok[m["path"]] = "합친 결과가 안 줄어듦"
                     elif not mi or abs(mi["duration"] - m["orig_dur"]) > max(2, 0.5 * len(m["members"])):
                         merged_ok[m["path"]] = "합친 결과 길이 불일치/손상"
@@ -1627,6 +2289,83 @@ class App(tk.Tk):
             return "주말 (토·일)"
         return "".join(WEEK[d] for d in days)
 
+    def _make_time_picker(self, parent, init_h, init_m, on_change=None):
+        """시간(00~23)·분(00~59) 클릭 선택 팝업 피커. (frame, get_str, set_hm) 반환."""
+        f = tk.Frame(parent, bg=THEME["ivory"])
+        state = {"h": int(init_h) % 24, "m": int(init_m) % 60, "pop": None}
+
+        def close_pop():
+            p = state.get("pop")
+            if p and p.winfo_exists():
+                p.destroy()
+            state["pop"] = None
+
+        def open_grid(anchor_btn, count, cols, cur_val, on_pick, hi_step=0):
+            close_pop()
+            pop = state["pop"] = tk.Toplevel(parent.winfo_toplevel())
+            pop.overrideredirect(True)
+            pop.configure(bg=THEME["slate"], padx=2, pady=2)
+            pop.transient(parent.winfo_toplevel())
+            inner = tk.Frame(pop, bg=THEME["ivory"], padx=6, pady=6)
+            inner.pack()
+            for v in range(count):
+                r, c = divmod(v, cols)
+                is_cur = (v == cur_val)
+                is_hi = (hi_step and v % hi_step == 0)
+                bg = THEME["slate"] if is_cur else (THEME["ivory_strip"] if is_hi else THEME["ivory"])
+                fg = THEME["ivory"] if is_cur else THEME["ink"]
+                b = tk.Button(inner, text=f"{v:02d}", width=3, bg=bg, fg=fg,
+                              activebackground=THEME["vermilion"], activeforeground="#ffffff",
+                              relief="flat", bd=0, highlightthickness=1, highlightbackground="#d5cebd",
+                              font=("", UI_FONT - (1 if count > 24 else 0), "bold" if (is_cur or is_hi) else "normal"),
+                              cursor="hand2", command=lambda val=v: (on_pick(val), close_pop()))
+                b.grid(row=r, column=c, padx=2, pady=2)
+            pop.update_idletasks()
+            x = anchor_btn.winfo_rootx()
+            y = anchor_btn.winfo_rooty() + anchor_btn.winfo_height() + 2
+            sw, sh = pop.winfo_screenwidth(), pop.winfo_screenheight()
+            pw, ph = pop.winfo_width(), pop.winfo_height()
+            if x + pw > sw - 12:
+                x = max(12, sw - pw - 12)
+            if y + ph > sh - 40:
+                y = max(12, anchor_btn.winfo_rooty() - ph - 2)
+            pop.geometry(f"+{x}+{y}")
+            pop.focus_force()
+            pop.bind("<FocusOut>", lambda e: pop.after(120, lambda: close_pop() if pop.winfo_exists() and pop.focus_get() is None else None))
+            pop.bind("<Escape>", lambda e: close_pop())
+
+        btn_h = tk.Button(f, text=f"{state['h']:02d} 시 ▾", bg="#ffffff", fg=THEME["ink"],
+                          activebackground=THEME["ivory_sel"], activeforeground=THEME["ink"],
+                          relief="flat", bd=0, highlightthickness=1, highlightbackground="#c2b9a5",
+                          padx=10, pady=5, cursor="hand2", font=("", UI_FONT + 1, "bold"))
+        btn_h.pack(side="left")
+        tk.Label(f, text=":", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT + 1, "bold"), padx=4).pack(side="left")
+        btn_m = tk.Button(f, text=f"{state['m']:02d} 분 ▾", bg="#ffffff", fg=THEME["ink"],
+                          activebackground=THEME["ivory_sel"], activeforeground=THEME["ink"],
+                          relief="flat", bd=0, highlightthickness=1, highlightbackground="#c2b9a5",
+                          padx=10, pady=5, cursor="hand2", font=("", UI_FONT + 1, "bold"))
+        btn_m.pack(side="left")
+
+        def pick_h(v):
+            state["h"] = v
+            btn_h.config(text=f"{v:02d} 시 ▾")
+            if on_change:
+                on_change()
+
+        def pick_m(v):
+            state["m"] = v
+            btn_m.config(text=f"{v:02d} 분 ▾")
+            if on_change:
+                on_change()
+
+        btn_h.config(command=lambda: open_grid(btn_h, 24, 6, state["h"], pick_h, hi_step=0))
+        btn_m.config(command=lambda: open_grid(btn_m, 60, 10, state["m"], pick_m, hi_step=5))
+
+        def get_str():
+            return f"{state['h']:02d}:{state['m']:02d}"
+
+        return f, get_str
+
     def open_schedule(self):
         if getattr(self, "_sched_win", None) and self._sched_win.winfo_exists():
             self._sched_win.lift()
@@ -1634,49 +2373,173 @@ class App(tk.Tk):
         w = self._sched_win = tk.Toplevel(self)
         w.title("예약")
         w.transient(self)
-        w.geometry("1060x900")
+        w.configure(bg=THEME["ivory"])
+        w.geometry("960x820")
+        w.minsize(880, 720)
         acts = self._acts()
-        big = ("", UI_FONT + 2)
 
-        head = ttk.Label(w, font=("", UI_FONT + 5, "bold"), padding=(14, 10, 14, 2))
-        head.pack(anchor="w")
-        ttk.Label(w, padding=(14, 0, 14, 6), foreground="#555", justify="left", text=(
-            "시각은 그 시각 그대로입니다 (예: 19:30 = 오후 7시 30분, 830 = 오전 8시 30분). 이미 지난 시각이면 다음 날로 잡힙니다.\n"
-            "예약은 이 프로그램이 켜져 있어야 실행됩니다. '컴퓨터 끄기'는 끄기 60초 전에 취소할 수 있는 창이 뜹니다.")).pack(anchor="w")
+        # ---- 상단 슬레이트 헤더 ----
+        hdr = tk.Frame(w, bg=THEME["slate"], padx=16, pady=12)
+        hdr.pack(fill="x")
+        head = tk.Label(hdr, bg=THEME["slate"], fg=THEME["ivory"], font=("", UI_FONT + 4, "bold"))
+        head.pack(side="left")
 
-        # --- 한 번만 예약
-        one = ttk.LabelFrame(w, text="한 번만 예약", padding=8)
-        one.pack(fill="x", padx=10, pady=4)
-        bar = ttk.Frame(one)
+        def toggle_off_btn():
+            self.off_after.set(not self.off_after.get())
+            upd_off_btn()
+            self._upd_sched_label()
+
+        off_btn = tk.Button(hdr, command=toggle_off_btn, relief="flat", bd=0, padx=14, pady=6,
+                            cursor="hand2", font=("", UI_FONT, "bold"))
+        off_btn.pack(side="right")
+
+        def upd_off_btn():
+            on = self.off_after.get()
+            off_btn.config(text="끝나면 컴퓨터 끄기: 켜짐" if on else "끝나면 컴퓨터 끄기: 꺼짐",
+                           bg=THEME["green"] if on else THEME["slate_btn"],
+                           fg="#ffffff" if on else THEME["ivory"],
+                           activebackground=THEME["green_hi"] if on else THEME["slate_hover"],
+                           activeforeground="#ffffff")
+
+        upd_off_btn()
+        tk.Frame(w, bg=THEME["vermilion"], height=3).pack(fill="x")
+
+        # ---- 하단 닫기 바를 먼저 pack 해 창이 작아져도 절대 안 잘리게 ----
+        last = tk.Frame(w, bg=THEME["ivory_strip"], padx=16, pady=10)
+        last.pack(side="bottom", fill="x")
+        tk.Label(last, text="'인코딩 시작' 예약을 켜면 메인 화면 예상 완료 시각이 그 시각 기준으로 계산됩니다.",
+                 bg=THEME["ivory_strip"], fg=THEME["muted"], font=("", UI_FONT - 1)).pack(side="left")
+        self._slate_btn(last, "닫기", w.destroy, accent=True).pack(side="right")
+
+        body = tk.Frame(w, bg=THEME["ivory"], padx=14, pady=10)
+        body.pack(fill="both", expand=True)
+
+        # --- 자주 쓰는 예약 (요일 반복 · 클릭 토글) ---
+        fav = ttk.LabelFrame(body, text="자주 쓰는 예약 (요일 반복 · 상태 칸을 눌러 켜기/끄기)", padding=10)
+        fav.pack(fill="both", expand=True, pady=(0, 8))
+        fbar = tk.Frame(fav, bg=THEME["ivory"])
+        fbar.pack(fill="x")
+        tk.Label(fbar, text="시각", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 6))
+        fpick_frame, fget_time = self._make_time_picker(fbar, 8, 30)
+        fpick_frame.pack(side="left", padx=(0, 14))
+        fact = tk.StringVar(value=ACT_OFF)
+        tk.Label(fbar, text="동작", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 6))
+        ttk.Combobox(fbar, textvariable=fact, values=acts, width=20, state="readonly").pack(side="left", padx=(0, 10))
+
+        # 요일 토글 버튼 7개 (못생긴 x 체크박스 대체)
+        drow = tk.Frame(fav, bg=THEME["ivory"])
+        drow.pack(fill="x", pady=(8, 6))
+        tk.Label(drow, text="요일", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 8))
+        dstate = [d < 5 for d in range(7)]
+        dbtns = []
+
+        def style_day(d):
+            on = dstate[d]
+            dbtns[d].config(
+                bg=THEME["slate"] if on else "#faf6ec",
+                fg=THEME["ivory"] if on else THEME["muted"],
+                activebackground=THEME["slate_hover"] if on else THEME["ivory_sel"],
+                activeforeground=THEME["ivory"] if on else THEME["ink"],
+                highlightbackground=THEME["slate"] if on else "#c6beab",
+            )
+
+        def flip_day(d):
+            dstate[d] = not dstate[d]
+            style_day(d)
+
+        for d in range(7):
+            b = tk.Button(drow, text=WEEK[d], width=3, relief="flat", bd=0, highlightthickness=1,
+                          pady=4, cursor="hand2", font=("", UI_FONT, "bold"),
+                          command=lambda d=d: flip_day(d))
+            b.pack(side="left", padx=2)
+            dbtns.append(b)
+            style_day(d)
+
+        def preset_days(ds):
+            for d in range(7):
+                dstate[d] = d in ds
+                style_day(d)
+
+        ttk.Button(drow, text="평일", command=lambda: preset_days(range(5))).pack(side="left", padx=(14, 3))
+        ttk.Button(drow, text="주말", command=lambda: preset_days((5, 6))).pack(side="left", padx=3)
+        ttk.Button(drow, text="매일", command=lambda: preset_days(range(7))).pack(side="left", padx=3)
+
+        ftv = ttk.Treeview(fav, columns=("on", "time", "days", "act", "next"), show="headings", height=4)
+        for c, h, wd in (("on", "상태", 92), ("time", "시각", 84), ("days", "요일", 150), ("act", "동작", 250),
+                         ("next", "다음 실행", 210)):
+            ftv.heading(c, text=h)
+            ftv.column(c, width=wd, anchor="center" if c in ("on", "time") else "w")
+        ftv.pack(fill="both", expand=True, pady=(4, 6))
+        frow = tk.Frame(fav, bg=THEME["ivory"])
+        frow.pack(fill="x")
+
+        def redraw_fav():
+            sel = ftv.selection()
+            ftv.delete(*ftv.get_children())
+            for i, f in enumerate(self.favs):
+                nxt = fmt_when(datetime.datetime.fromtimestamp(f["next"])) if f.get("on") and f.get("next") else ""
+                ftv.insert("", "end", iid=str(i), values=("● 켜짐" if f.get("on") else "○ 꺼짐", f["time"],
+                                                          self._days_text(f.get("days")), f["act"], nxt))
+            ftv.selection_set([s for s in sel if ftv.exists(s)])
+            self._upd_sched_label()
+
+        def add_fav():
+            hm = parse_clock(fget_time())
+            days = [d for d in range(7) if dstate[d]]
+            if not days:
+                messagebox.showerror("자주 쓰는 예약", "요일을 하나 이상 고르세요.", parent=w)
+                return
+            f = {"time": f"{hm[0]:02d}:{hm[1]:02d}", "act": fact.get(), "guid": self._plan_guid.get(fact.get()),
+                 "days": days, "on": True}
+            f["next"] = self._fav_next(f)
+            self.favs.append(f)
+            self._save_settings()
+            redraw_fav()
+            ftv.selection_set(str(len(self.favs) - 1))
+            self.msg.config(text="자주 쓰는 예약을 추가하고 켰습니다")
+
+        def toggle_fav(iids=None):
+            for s in iids or ftv.selection():
+                f = self.favs[int(s)]
+                f["on"] = not f.get("on")
+                f["next"] = self._fav_next(f) if f["on"] else None
+            self._save_settings()
+            redraw_fav()
+
+        def del_fav():
+            for i in sorted((int(i) for i in ftv.selection()), reverse=True):
+                del self.favs[i]
+            self._save_settings()
+            redraw_fav()
+
+        def on_fclick(e):
+            row = ftv.identify_row(e.y)
+            if row and ftv.identify_column(e.x) == "#1":
+                ftv.selection_set(row)
+                toggle_fav([row])
+                return "break"
+
+        ftv.bind("<Button-1>", on_fclick)
+        self._slate_btn(fbar, "즐겨찾기 추가", add_fav).pack(side="left")
+        ttk.Button(frow, text="켜기 / 끄기", command=toggle_fav).pack(side="left")
+        ttk.Button(frow, text="선택 삭제", command=del_fav).pack(side="left", padx=6)
+
+        # --- 한 번만 예약 ---
+        one = ttk.LabelFrame(body, text="한 번만 예약", padding=10)
+        one.pack(fill="both", expand=True)
+        bar = tk.Frame(one, bg=THEME["ivory"])
         bar.pack(fill="x")
-        tval = tk.StringVar(value="20:00")
-        ttk.Label(bar, text="시각").pack(side="left")
-        ttk.Entry(bar, textvariable=tval, width=7, font=big).pack(side="left", padx=(4, 12))
         today = datetime.date.today()
         names = ("오늘", "내일", "모레")
-        day_opts = ["자동 (다음에 오는 그 시각)"] + [
+        day_opts = ["자동 (다음 그 시각)"] + [
             f"{names[k] if k < 3 else ''} {d.month}/{d.day}({WEEK[d.weekday()]})".strip()
             for k, d in ((k, today + datetime.timedelta(days=k)) for k in range(8))]
         dval = tk.StringVar(value=day_opts[0])
-        ttk.Label(bar, text="날짜").pack(side="left")
-        ttk.Combobox(bar, textvariable=dval, values=day_opts, width=22, state="readonly").pack(side="left", padx=(4, 12))
         aval = tk.StringVar(value=ACT_START)
-        ttk.Label(bar, text="동작").pack(side="left")
-        ttk.Combobox(bar, textvariable=aval, values=acts, width=22, state="readonly").pack(side="left", padx=4)
-        preview = ttk.Label(one, font=("", UI_FONT, "bold"), padding=(0, 6, 0, 2))
-        preview.pack(anchor="w")
-        tv = ttk.Treeview(one, columns=("when", "act", "st"), show="headings", height=4)
-        for c, h, wd in (("when", "실행 시각", 260), ("act", "동작", 330), ("st", "상태", 120)):
-            tv.heading(c, text=h)
-            tv.column(c, width=wd, anchor="w")
-        tv.pack(fill="x", pady=(4, 4))
-        brow = ttk.Frame(one)
-        brow.pack(fill="x")
+        preview = tk.Label(one, bg=THEME["ivory"], font=("", UI_FONT, "bold"), anchor="w", pady=4)
 
         def target():
-            hm = parse_clock(tval.get())
-            if not hm:
-                return None, "시각 형식이 맞지 않습니다 (예: 19:30, 830)"
+            hm = parse_clock(oget_time())
             i = day_opts.index(dval.get())
             if i == 0:
                 return next_clock(*hm), ""
@@ -1688,10 +2551,27 @@ class App(tk.Tk):
                 return
             dt, err = target()
             preview.config(text=f"→ {fmt_when(dt)} 에 '{aval.get()}'" if dt else f"→ {err}",
-                           foreground="#0050b0" if dt else "#c00000")
+                           fg=THEME["green"] if dt else THEME["vermilion"])
 
-        for v in (tval, dval, aval):
+        tk.Label(bar, text="시각", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 6))
+        opick_frame, oget_time = self._make_time_picker(bar, 20, 0, on_change=upd_preview)
+        opick_frame.pack(side="left", padx=(0, 12))
+        tk.Label(bar, text="날짜", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 4))
+        ttk.Combobox(bar, textvariable=dval, values=day_opts, width=18, state="readonly").pack(side="left", padx=(0, 12))
+        tk.Label(bar, text="동작", bg=THEME["ivory"], fg=THEME["ink"], font=("", UI_FONT, "bold")).pack(side="left", padx=(0, 4))
+        ttk.Combobox(bar, textvariable=aval, values=acts, width=18, state="readonly").pack(side="left", padx=(0, 10))
+
+        for v in (dval, aval):
             v.trace_add("write", upd_preview)
+        preview.pack(fill="x")
+
+        tv = ttk.Treeview(one, columns=("when", "act", "st"), show="headings", height=3)
+        for c, h, wd in (("when", "실행 시각", 230), ("act", "동작", 300), ("st", "상태", 110)):
+            tv.heading(c, text=h)
+            tv.column(c, width=wd, anchor="w")
+        tv.pack(fill="both", expand=True, pady=(2, 6))
+        brow = tk.Frame(one, bg=THEME["ivory"])
+        brow.pack(fill="x")
 
         def redraw_one():
             tv.delete(*tv.get_children())
@@ -1719,108 +2599,14 @@ class App(tk.Tk):
             self.sched[:] = [e for e in self.sched if not e["done"]]
             redraw_one()
 
-        ttk.Button(bar, text="추가", command=add_one).pack(side="left", padx=8)
+        self._slate_btn(bar, "추가", add_one).pack(side="left")
         ttk.Button(brow, text="선택 삭제", command=del_one).pack(side="left")
         ttk.Button(brow, text="끝난 것 지우기", command=clear_done).pack(side="left", padx=6)
 
-        # --- 즐겨찾기 (요일 반복)
-        fav = ttk.LabelFrame(w, text="자주 쓰는 예약 (고른 요일마다 반복 · 켜 둔 것만 실행)", padding=8)
-        fav.pack(fill="both", expand=True, padx=10, pady=4)
-        fbar = ttk.Frame(fav)
-        fbar.pack(fill="x")
-        fval = tk.StringVar(value="08:30")
-        ttk.Label(fbar, text="시각").pack(side="left")
-        ttk.Entry(fbar, textvariable=fval, width=7, font=big).pack(side="left", padx=(4, 12))
-        fact = tk.StringVar(value=ACT_OFF)
-        ttk.Label(fbar, text="동작").pack(side="left")
-        ttk.Combobox(fbar, textvariable=fact, values=acts, width=22, state="readonly").pack(side="left", padx=4)
-        drow = ttk.Frame(fav)
-        drow.pack(fill="x", pady=(6, 0))
-        dvars = [tk.BooleanVar(value=d < 5) for d in range(7)]
-        ttk.Label(drow, text="요일").pack(side="left")
-        for d in range(7):
-            ttk.Checkbutton(drow, text=WEEK[d], variable=dvars[d]).pack(side="left", padx=2)
-
-        def preset_days(ds):
-            for d in range(7):
-                dvars[d].set(d in ds)
-
-        ttk.Button(drow, text="평일", command=lambda: preset_days(range(5))).pack(side="left", padx=(12, 2))
-        ttk.Button(drow, text="주말", command=lambda: preset_days((5, 6))).pack(side="left", padx=2)
-        ttk.Button(drow, text="매일", command=lambda: preset_days(range(7))).pack(side="left", padx=2)
-
-        ftv = ttk.Treeview(fav, columns=("on", "time", "days", "act", "next"), show="headings", height=6)
-        for c, h, wd in (("on", "켜짐", 90), ("time", "시각", 90), ("days", "요일", 170), ("act", "동작", 300),
-                         ("next", "다음 실행", 220)):
-            ftv.heading(c, text=h)
-            ftv.column(c, width=wd, anchor="center" if c in ("on", "time") else "w")
-        ftv.pack(fill="both", expand=True, pady=(8, 4))
-        frow = ttk.Frame(fav)
-        frow.pack(fill="x")
-
-        def redraw_fav():
-            sel = ftv.selection()
-            ftv.delete(*ftv.get_children())
-            for i, f in enumerate(self.favs):
-                nxt = fmt_when(datetime.datetime.fromtimestamp(f["next"])) if f.get("on") and f.get("next") else ""
-                ftv.insert("", "end", iid=str(i), values=("● 켜짐" if f.get("on") else "○ 꺼짐", f["time"],
-                                                          self._days_text(f.get("days")), f["act"], nxt))
-            ftv.selection_set([s for s in sel if ftv.exists(s)])
-            self._upd_sched_label()
-
-        def add_fav():
-            hm = parse_clock(fval.get())
-            if not hm:
-                messagebox.showerror("자주 쓰는 예약", "시각 형식이 맞지 않습니다 (예: 08:30, 830)", parent=w)
-                return
-            days = [d for d in range(7) if dvars[d].get()]
-            if not days:
-                messagebox.showerror("자주 쓰는 예약", "요일을 하나 이상 고르세요.", parent=w)
-                return
-            f = {"time": f"{hm[0]:02d}:{hm[1]:02d}", "act": fact.get(), "guid": self._plan_guid.get(fact.get()),
-                 "days": days, "on": False}
-            self.favs.append(f)
-            self._save_settings()
-            redraw_fav()
-            ftv.selection_set(str(len(self.favs) - 1))
-            self.msg.config(text="자주 쓰는 예약을 추가했습니다 (꺼진 상태 - '켜짐' 칸을 누르거나 '켜기 / 끄기'로 켜세요)")
-
-        def toggle_fav(iids=None):
-            for s in iids or ftv.selection():
-                f = self.favs[int(s)]
-                f["on"] = not f.get("on")
-                f["next"] = self._fav_next(f) if f["on"] else None
-            self._save_settings()
-            redraw_fav()
-
-        def del_fav():
-            for i in sorted((int(i) for i in ftv.selection()), reverse=True):
-                del self.favs[i]
-            self._save_settings()
-            redraw_fav()
-
-        def on_fclick(e):  # '켜짐' 칸을 누르면 바로 켜고 끔
-            row = ftv.identify_row(e.y)
-            if row and ftv.identify_column(e.x) == "#1":
-                ftv.selection_set(row)
-                toggle_fav([row])
-                return "break"
-
-        ftv.bind("<Button-1>", on_fclick)
-        ttk.Button(fbar, text="즐겨찾기에 추가", command=add_fav).pack(side="left", padx=8)
-        ttk.Button(frow, text="켜기 / 끄기", command=toggle_fav).pack(side="left")
-        ttk.Button(frow, text="선택 삭제", command=del_fav).pack(side="left", padx=6)
-
-        # --- 인코딩이 끝나면 끄기 (이번 한 번, 저장 안 함)
-        last = ttk.Frame(w, padding=(10, 6, 10, 10))
-        last.pack(fill="x")
-        ttk.Checkbutton(last, text="인코딩이 다 끝나면 컴퓨터 끄기 (이번 한 번만)", variable=self.off_after,
-                        command=self._upd_sched_label).pack(side="left")
-        ttk.Button(last, text="닫기", command=w.destroy).pack(side="right")
-
         def upd_head():
             now = datetime.datetime.now()
-            head.config(text=f"오늘  {now:%Y-%m-%d} ({WEEK[now.weekday()]})      지금  {now:%H:%M}")
+            head.config(text=f"예약   ·   오늘 {now:%m/%d}({WEEK[now.weekday()]}) {now:%H:%M}")
+            upd_off_btn()
             upd_preview()
 
         self._sched_redraw = lambda: (redraw_one(), redraw_fav(), upd_head())
@@ -1831,14 +2617,18 @@ class App(tk.Tk):
     def _upd_sched_label(self):
         parts = []
         if self.off_after.get():
-            parts.append("인코딩 끝나면 컴퓨터 끄기")
+            parts.append("끝나면 끄기")
         nxt = [(e["at"], e["act"]) for e in self.sched if not e["done"]]
         nxt += [(f["next"], f["act"]) for f in self.favs if f.get("on") and f.get("next")]
         if nxt:
             at, act = min(nxt)
-            parts.append(f"다음 예약: {fmt_when(datetime.datetime.fromtimestamp(at))} {act}"
-                         + (f"  (그 외 {len(nxt) - 1}건)" if len(nxt) > 1 else ""))
-        self.sdlbl.config(text="  |  ".join(parts))
+            parts.append(f"예약: {fmt_when(datetime.datetime.fromtimestamp(at))} {act}"
+                         + (f" 외 {len(nxt) - 1}건" if len(nxt) > 1 else ""))
+        urls = getattr(self, "remote_urls", [])
+        if urls:
+            parts.append(f"폰: {urls[0]}")
+        self.sdlbl.config(text="  │  ".join(parts))
+        self.sched_summary()
 
     def _run_act(self, act, guid=None, when=""):
         try:
@@ -2010,7 +2800,7 @@ class App(tk.Tk):
                         self.refresh(iid)
                     self.pb["value"] = m[3]
                 elif k == "mout":  # 합치기 결과: 멤버마다 기록해 두고 '줄어든 원본 삭제'에서 검증해 사용
-                    self._set_merge(m[1], m[2], m[3], m[4], m[5])
+                    self._set_merge(m[1], m[2], m[3], m[4], m[5], is_copy=m[6] if len(m) > 6 else False)
                 elif k == "oldmerge":
                     self._link_old_merge(m[1], m[2])
                 elif k == "speed":  # 파일 하나 끝날 때마다 실측 속도를 이동평균으로 저장
