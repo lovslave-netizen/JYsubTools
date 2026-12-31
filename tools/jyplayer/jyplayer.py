@@ -42,7 +42,7 @@ import time  # noqa: E402
 import jyupdate  # noqa: E402
 import mpv  # noqa: E402
 from send2trash import send2trash  # noqa: E402
-from PySide6.QtCore import QByteArray, QDir, QEvent, QMimeData, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QByteArray, QDir, QEvent, QEventLoop, QMimeData, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal  # noqa: E402
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtGui import (  # noqa: E402
     QActionGroup, QColor, QCursor, QDrag, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap,
@@ -59,6 +59,7 @@ VIDEO_EXTS = {
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg",
     ".ts", ".m2ts", ".mts", ".3gp", ".ogv", ".vob", ".rm", ".rmvb", ".asf", ".divx",
 }
+SUB_EXTS = (".srt", ".smi", ".ass", ".ssa", ".vtt", ".sub")  # 재생목록에 표시할 자막 파일 (앞에 있는 것이 먼저)
 SETTINGS_PATH = os.path.join(app_dir(), "JYPlayer_settings.json")
 
 # Windows 가상키 코드 - 키보드 배열/한글 입력 상태와 무관하게 동작시키기 위해 사용
@@ -237,6 +238,34 @@ class VideoWidget(QWidget):
         ev.accept()
 
 
+# 화면 색 ("불 꺼진 영화관"): 색은 여기서만 정하고, 스타일시트에서는 @이름 으로 쓴다
+THEME = {
+    "bg": "#211e22",       # 바탕
+    "field": "#2d292e",    # 입력 칸, 메뉴
+    "hover": "#332e34",    # 마우스를 올린 곳
+    "now": "#3a343b",      # 재생 중인 줄, 눌린 버튼
+    "line": "#443e45",     # 선, 막대 바탕
+    "edge": "#6b616c",     # 고른 줄 테두리
+    "text": "#ece6df",     # 글자, 주요 버튼
+    "muted": "#a39b9c",    # 흐린 글자
+    "brass": "#e0b062",    # 별, 재생 위치, 켜짐 표시
+    "danger": "#f0917f",   # 오류
+}
+
+
+def qss(text):
+    return re.sub(r"@([a-z]+)", lambda m: THEME[m.group(1)], text)
+
+
+def dark_title(widget):
+    """창 틀을 윈도우가 그리는 창(추가·경고·비교)의 제목 표시줄도 어둡게."""
+    try:
+        on = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(int(widget.winId())), 20, ctypes.byref(on), ctypes.sizeof(on))
+    except (OSError, AttributeError):
+        pass  # 오래된 윈도우에서는 기본 색 그대로
+
+
 _ICON_CACHE = {}
 
 
@@ -251,6 +280,13 @@ _LUCIDE = {
     "volume": ('<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/>'
                '<path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>'),
     "check": '<path d="M20 6 9 17l-5-5"/>',
+    "star": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    "star_f": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    "shuffle": ('<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/>'
+                '<path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>'),
+    "captions": '<rect width="18" height="14" x="3" y="5" rx="2" ry="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>',
+    "settings": '<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
+    "search": '<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
     "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
     "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     "square": '<rect width="18" height="18" x="3" y="3" rx="2"/>',
@@ -265,7 +301,7 @@ _LUCIDE = {
 }
 
 
-def draw_icon(kind, color="#2b2622", size=16):
+def draw_icon(kind, color=THEME["text"], size=16):
     """Lucide 아이콘을 지정한 색·크기로 그린다 (유니코드 글자/이모지 대신). kind 가 없으면 빈 칸."""
     key = (kind, color, size)
     if key in _ICON_CACHE:
@@ -293,106 +329,161 @@ def icon_btn(btn, kind):
 
 def icon_only(btn, kind, tip):
     """아이콘만 보이게 (글자는 마우스를 올리면 말풍선으로)."""
-    btn.setIcon(draw_icon(kind, size=20))
+    btn.setIcon(draw_icon(kind, size=18))
     btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
-    btn.setIconSize(QSize(20, 20))
-    btn.setFixedSize(30, 30)
-    btn.setStyleSheet("QToolButton { padding: 0px; background: #f3ecdd; border: 1px solid #e2d8c6; border-radius: 8px; }"
-                      "QToolButton:hover { background: #ebe2d0; }")  # 시안과 같은 테두리 칸 (글자 여백은 0)
+    btn.setIconSize(QSize(18, 18))
+    btn.setFixedSize(32, 32)
+    btn.setObjectName("icon")
     btn.setToolTip(tip)
-
-
-def _extra_qss():
-    """콤보 상자 화살표(구분선이 있는 칸)와 둥근 재생·정지 버튼 모양 - 시안과 같게."""
-    path = os.path.join(tempfile.gettempdir(), "jyplayer_chevron_dark.svg")
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" '
-                    'stroke="#2b2622" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>')
-        url = path.replace("\\", "/")
-    except OSError:
-        url = ""
-    return (
-        "QComboBox { min-height: 30px; padding: 0 30px 0 10px; border-radius: 8px; }\n"
-        "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 26px; border: none; "
-        "background: transparent; outline: none; margin: 0px; padding: 0px; }\n"
-        "QComboBox:focus, QComboBox:on { outline: none; }\n"
-        f"QComboBox::down-arrow {{ image: url({url}); width: 14px; height: 14px; }}\n"
-        "QComboBox:on, QComboBox:focus, QComboBox:hover { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; "
-        "border-radius: 8px; padding: 0 30px 0 10px; }\n"
-        "QComboBox::drop-down:on { background: transparent; border: none; }\n"
-        "QToolButton#primary { border-radius: 20px; padding: 0px; }\n"
-        "QToolButton#round { border-radius: 20px; padding: 0px; }\n"
-        "QToolButton#outline { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; border-radius: 8px; font-weight: 600; padding: 6px 14px; }\n"
-        "QWidget#titlebar { background: #f3ecdd; border-bottom: 1px solid #e2d8c6; }\n"
-        "QLabel#wintitle { color: #2b2622; font-size: 12px; padding-left: 2px; }\n"
-        "QToolButton#winbtn, QToolButton#wincls { background: transparent; border: none; border-radius: 0px; padding: 0px; }\n"
-        "QToolButton#winbtn:hover { background: #ebe2d0; }\n"
-        "QToolButton#wincls:hover { background: #c42b1c; }\n"
-        "QSplitter::handle { background: #f3ecdd; }\n"
-        "QSplitter::handle:hover { background: #cfc4b0; }\n"
-        "QWidget#leftpane { background: #f3ecdd; }\n"
-        "QWidget#side { background: #f3ecdd; }\n"
-    )
 
 
 ROLE_PATH = Qt.UserRole
 ROLE_FOLDER = Qt.UserRole + 1    # 둘째 줄에 작게 보일 폴더
 ROLE_LENGTH = Qt.UserRole + 2    # 영상 길이(초)
 ROLE_PLAYING = Qt.UserRole + 3   # 지금 재생 중인 줄인지
+ROLE_FAV = Qt.UserRole + 4       # 즐겨찾기(별) 한 파일인지
+
+
+ROLE_SUB = Qt.UserRole + 5       # 자막 표시 글자 (SRT, SMI, 내장 …). 없으면 빈 글자
+
+
+def find_sub_files(paths):
+    """영상 경로 -> 옆에 있는 자막 종류("SRT" 등). 재생할 때 자동으로 붙는 이름만 본다: 영상이름.srt, 영상이름.ko.srt"""
+    by_folder = {}
+    for p in paths:
+        by_folder.setdefault(os.path.dirname(p), []).append(p)
+    result = {}
+    for folder, videos in by_folder.items():
+        subs = {}   # 자막 이름(확장자 뺀 소문자) -> 가장 앞선 종류의 번호
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            names = []
+        for n in names:
+            stem, ext = os.path.splitext(n.lower())
+            if ext in SUB_EXTS:
+                rank = SUB_EXTS.index(ext)
+                for key in {stem, re.sub(r"\.[a-z]{2,3}([-_][a-z0-9]+)?$", "", stem)}:
+                    subs[key] = min(rank, subs.get(key, rank))
+        for v in videos:
+            rank = subs.get(os.path.splitext(os.path.basename(v))[0].lower())
+            result[v] = "" if rank is None else SUB_EXTS[rank][1:].upper()
+    return result
+
+
+def name_problem(folder, old_name, new_name):
+    """새 파일 이름에 문제가 있으면 이유를, 없으면 빈 글자를 돌려준다."""
+    stem = new_name[:len(new_name) - len(os.path.splitext(old_name)[1])]  # splitext(".mp4") 는 이름으로 보므로 직접 자른다
+    if not stem.strip():
+        return "이름을 입력하세요"
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', new_name):
+        return '이름에 쓸 수 없는 글자가 있습니다:  < > : " / \\ | ? *'
+    if re.fullmatch(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])", stem.split(".")[0].strip(), re.I):
+        return "윈도우가 쓰는 이름이라 사용할 수 없습니다"
+    if new_name.lower() != old_name.lower() and os.path.exists(os.path.join(folder, new_name)):
+        return "같은 이름의 파일이 이미 있습니다"
+    return ""
+
+
+def matching_subs(video):
+    """이 영상에 딸린 자막 파일 이름들 (영상이름.srt, 영상이름.ko.srt). 이름이 같은 다른 영상이 있으면 같이 쓰는 것이라 뺀다."""
+    folder, name = os.path.split(video)
+    stem = os.path.splitext(name)[0].lower()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    if any(n.lower() != name.lower() and os.path.splitext(n)[0].lower() == stem
+           and os.path.splitext(n)[1].lower() in VIDEO_EXTS for n in names):
+        return []
+    return [n for n in names if os.path.splitext(n)[1].lower() in SUB_EXTS and n.lower().startswith(stem)
+            and re.fullmatch(r"(\.[a-z]{2,3}([-_][a-z0-9]+)?)?", os.path.splitext(n)[0].lower()[len(stem):])]
+
+
+def star_rect(row_rect):
+    """재생목록 한 줄에서 별이 차지하는 칸 (첫 줄 오른쪽 끝). 그리기와 누르기가 같은 자리를 쓴다."""
+    return QRect(row_rect.right() - 40, row_rect.y() + 5, 26, 26)
 
 
 class PlaylistDelegate(QStyledItemDelegate):
-    """재생목록 한 줄: 첫 줄 파일 이름, 둘째 줄 폴더 + 영상 길이. 재생 중인 줄은 진한 바탕."""
+    """재생목록 한 줄: 첫 줄 파일 이름, 둘째 줄 폴더 + 영상 길이.
+    재생 중인 줄이 가장 밝고, 거기서 먼 줄일수록 조금씩 어두워진다. 재생 중인 줄 아래 선은 재생 위치."""
 
-    def _small(self, font):
-        f = QFont(font)
-        f.setPointSizeF(max(7.0, font.pointSizeF() - 1.5))
-        return f
+    def _fonts(self, base):
+        name, small, tag = QFont(base), QFont(base), QFont(base)
+        name.setWeight(QFont.Medium)
+        small.setPointSizeF(max(7.0, base.pointSizeF() - 1.25))
+        tag.setPointSizeF(max(6.5, base.pointSizeF() - 2.25))
+        tag.setWeight(QFont.DemiBold)
+        return name, small, tag
 
     def sizeHint(self, option, index):
-        h = QFontMetrics(option.font).height() + QFontMetrics(self._small(option.font)).height()
-        return QSize(100, h + 15)
+        _, small, _ = self._fonts(option.font)
+        return QSize(100, QFontMetrics(option.font).height() + QFontMetrics(small).height() + 16)
 
     def paint(self, p, option, index):
+        listw = option.widget
+        now_row = getattr(listw, "now_row", -1)
         playing = bool(index.data(ROLE_PLAYING))
         selected = bool(option.state & QStyle.State_Selected)
         hover = bool(option.state & QStyle.State_MouseOver)
-        r = option.rect.adjusted(0, 1, 0, -1)
+        far = 0 if now_row < 0 or selected or hover else abs(index.row() - now_row)
+        r = option.rect
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
-        bg = "#2f3237" if playing else "#d8cbb3" if selected else "#ebe2d0" if hover else None
+        bg = "now" if playing else "hover" if hover else "field" if selected else None
         if bg:
-            # 재생 중이면서 골라 둔 줄은 테두리를 더해 구분한다
-            p.setPen(QPen(QColor("#d39a2c"), 2) if playing and selected else Qt.NoPen)
-            p.setBrush(QColor(bg))
-            p.drawRoundedRect(QRectF(r).adjusted(1, 1, -1, -1), 5, 5)
-        name_col = QColor("#ffffff" if playing else "#2b2622")
-        sub_col = QColor("#cfc4b0" if playing else "#7a6f63")
+            p.fillRect(r, QColor(THEME[bg]))
+        if selected:
+            p.setPen(QPen(QColor(THEME["brass" if playing else "edge"]), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5))
+        name_font, small, tag = self._fonts(option.font)
+        if playing:
+            name_font.setWeight(QFont.Bold)
+            name_font.setPointSizeF(option.font.pointSizeF() + 0.75)
+        fm, sfm, tfm = QFontMetrics(name_font), QFontMetrics(small), QFontMetrics(tag)
+        name_h = QFontMetrics(option.font).height()
+        top = r.y() + (r.height() - name_h - sfm.height() - 2) / 2
+        x, right = r.x() + 44, r.right() - 20
+        name_a, sub_a = max(0.6, 1 - far * 0.06), max(0.82, 1 - far * 0.03)  # 멀어도 읽을 수 있는 밝기까지만
+        p.setOpacity(name_a)
         icon = index.data(Qt.DecorationRole)   # 본 파일 체크
         if isinstance(icon, QIcon):
-            icon.paint(p, r.x() + 7, r.y() + 7, 14, 14)
-        x, w = r.x() + 27, r.width() - 36
-        fm = QFontMetrics(option.font)
-        small = self._small(option.font)
-        sfm = QFontMetrics(small)
-        font = QFont(option.font)
-        font.setBold(playing)
-        p.setFont(font)
-        p.setPen(name_col)
-        name = QFontMetrics(font).elidedText(index.data(Qt.DisplayRole) or "", Qt.ElideMiddle, w)
-        p.drawText(QRectF(x, r.y() + 5, w, fm.height()), Qt.AlignLeft | Qt.AlignVCenter, name)
+            icon.paint(p, r.x() + 18, r.y() + (r.height() - 14) // 2, 14, 14)
+        fav = bool(index.data(ROLE_FAV))
+        if fav or hover:   # 별: 즐겨찾기는 늘 보이고, 빈 별은 마우스를 올린 줄에만
+            star = draw_icon("star_f", THEME["brass"]) if fav else draw_icon("star", THEME["muted"])
+            star.paint(p, star_rect(r).adjusted(6, 6, -6, -6))
+        sub = index.data(ROLE_SUB)
+        nx = x
+        if sub:   # 파일 이름 왼쪽의 작은 자막 표시
+            box = QRectF(x, top + (name_h - tfm.height()) / 2, tfm.horizontalAdvance(sub) + 10, tfm.height())
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(THEME["edge" if playing else "line"]))
+            p.drawRoundedRect(box, 2, 2)
+            p.setFont(tag)
+            p.setPen(QColor(THEME["text"]))
+            p.drawText(box, Qt.AlignCenter, sub)
+            nx = x + box.width() + 7
+        p.setFont(name_font)
+        p.setPen(QColor(THEME["text"]))
+        w = right - 22 - nx
+        name = fm.elidedText(index.data(Qt.DisplayRole) or "", Qt.ElideMiddle, int(w))
+        p.drawText(QRectF(nx, top - 2, w, name_h + 4), Qt.AlignLeft | Qt.AlignVCenter, name)
+        p.setOpacity(sub_a)
         p.setFont(small)
-        p.setPen(sub_col)
-        y = r.y() + 6 + fm.height()
-        length = index.data(ROLE_LENGTH)
-        lw = 0
+        p.setPen(QColor(THEME["muted"]))
+        y, length, lw = top + name_h + 2, index.data(ROLE_LENGTH), 0
         if length:
             text = fmt_time(length)
             lw = sfm.horizontalAdvance(text) + 10
-            p.drawText(QRectF(x, y, w, sfm.height()), Qt.AlignRight | Qt.AlignVCenter, text)
-        folder = sfm.elidedText(index.data(ROLE_FOLDER) or "", Qt.ElideMiddle, max(0, w - lw))
-        p.drawText(QRectF(x, y, w - lw, sfm.height()), Qt.AlignLeft | Qt.AlignVCenter, folder)
+            p.drawText(QRectF(x, y, right - x, sfm.height()), Qt.AlignRight | Qt.AlignVCenter, text)
+        folder = sfm.elidedText(index.data(ROLE_FOLDER) or "", Qt.ElideMiddle, max(0, int(right - x - lw)))
+        p.drawText(QRectF(x, y, right - x - lw, sfm.height()), Qt.AlignLeft | Qt.AlignVCenter, folder)
+        p.setOpacity(1)
+        if playing:
+            p.fillRect(QRectF(r.x(), r.bottom() - 1, r.width() * getattr(listw, "progress", 0.0), 2), QColor(THEME["brass"]))
         p.restore()
 
 
@@ -401,6 +492,7 @@ class PlaylistWidget(QListWidget):
     안에서는: 고르지 않은 줄에서 끌면 여러 개 선택, 이미 고른 줄을 끌면 순서 바꾸기."""
     filesDropped = Signal(list)
     rowsMoved = Signal(list, int)  # 옮길 줄들, 끼워 넣을 자리
+    starClicked = Signal(str)      # 별을 누른 줄의 파일 경로
     MIME = "application/x-jyplayer-rows"
 
     def __init__(self):
@@ -410,8 +502,49 @@ class PlaylistWidget(QListWidget):
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)  # 마우스 드래그/휠 스크롤이 부드럽게
         self._drop_row = None
+        self.now_row = -1         # 재생 중인 줄 (없으면 -1)
+        self.progress = 0.0       # 재생 위치 0~1 (재생 중인 줄 아래 선)
+        self._star_press = False  # 별을 누르고 있는 중 (고르기·끌기로 이어지지 않게)
+
+    def set_now(self, row):
+        if row != self.now_row:
+            self.now_row, self.progress = row, 0.0
+            self.viewport().update()
+
+    def set_progress(self, value):
+        if self.now_row >= 0 and abs(value - self.progress) >= 0.002:
+            self.progress = value
+            self.viewport().update(self.visualItemRect(self.item(self.now_row)))
+
+    def _press_star(self, ev):
+        """별 자리를 눌렀으면 별만 켜고 끈다. 선택·재생은 그대로 둔다."""
+        pos = ev.position().toPoint()
+        item = self.itemAt(pos)
+        self._star_press = (ev.button() == Qt.LeftButton and item is not None
+                            and star_rect(self.visualItemRect(item)).contains(pos))
+        if self._star_press:
+            self.starClicked.emit(item.data(ROLE_PATH))
+            ev.accept()
+        return self._star_press
+
+    def mouseMoveEvent(self, ev):
+        if not self._star_press:
+            super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._star_press:
+            self._star_press = False
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        if not self._press_star(ev):  # 별을 빠르게 두 번 눌러도 재생되지 않게
+            super().mouseDoubleClickEvent(ev)
 
     def mousePressEvent(self, ev):
+        if self._press_star(ev):
+            return
         item = self.itemAt(ev.position().toPoint())
         self.setDragEnabled(ev.button() == Qt.LeftButton and ev.modifiers() == Qt.NoModifier
                             and item is not None and item.isSelected())
@@ -473,20 +606,27 @@ class PlaylistWidget(QListWidget):
 
     def paintEvent(self, ev):
         super().paintEvent(ev)
-        if self._drop_row is None or not self.count():
+        if not self.count():
+            p = QPainter(self.viewport())
+            p.setPen(QColor(THEME["muted"]))
+            p.drawText(self.viewport().rect().adjusted(20, 24, -20, 0), Qt.AlignTop | Qt.AlignHCenter | Qt.TextWordWrap,
+                       "영상 파일이나 폴더를\n여기에 끌어다 놓으세요")
+            p.end()
+            return
+        if self._drop_row is None:
             return
         last = self._drop_row >= self.count()
         rect = self.visualItemRect(self.item(self.count() - 1 if last else self._drop_row))
         y = rect.bottom() if last else rect.top()
         p = QPainter(self.viewport())
-        p.setPen(QPen(QColor("#2f3237"), 3))
+        p.setPen(QPen(QColor(THEME["brass"]), 2))
         p.drawLine(4, y, self.viewport().width() - 4, y)
         p.end()
 
 
 class LengthProbe(QObject):
-    """목록에 보일 영상 길이를 뒤에서 하나씩 읽는다 (화면·소리 없는 mpv 를 따로 하나 씀)."""
-    found = Signal(str, float)
+    """목록에 보일 영상 길이와 내장 자막 유무를 뒤에서 하나씩 읽는다 (화면·소리 없는 mpv 를 따로 하나 씀)."""
+    found = Signal(str, float, bool)
 
     def __init__(self):
         super().__init__()
@@ -521,9 +661,9 @@ class LengthProbe(QObject):
                     break
                 if gen != self._gen:
                     continue
-                d = self._read(pl, path)
+                d, has_sub = self._read(pl, path)
                 if d and not self._stop:
-                    self.found.emit(path, d)
+                    self.found.emit(path, d, has_sub)
         except Exception:
             pass  # 길이는 참고용이라 못 읽어도 재생에는 영향 없음
         finally:
@@ -531,13 +671,14 @@ class LengthProbe(QObject):
                 pl.terminate()
 
     def _read(self, pl, path):
-        d = None
+        d, has_sub = None, False
         try:
             pl.loadfile(path)
             t0 = time.monotonic()
             while not self._stop and time.monotonic() - t0 < 8:
                 if pl.path == path and pl.duration:
                     d = float(pl.duration)
+                    has_sub = any(t.get("type") == "sub" for t in (pl.track_list or []))
                     break
                 if pl.idle_active and time.monotonic() - t0 > 0.5:
                     break  # 열지 못한 파일
@@ -548,7 +689,7 @@ class LengthProbe(QObject):
                 time.sleep(0.01)
         except Exception:
             pass
-        return d
+        return d, has_sub
 
 
 class ClickSlider(QSlider):
@@ -627,7 +768,8 @@ class FullscreenBar(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setObjectName("fsbar")
         self.btn_play = QToolButton()
-        self.btn_play.setIcon(draw_icon("play_f", "#ffffff"))
+        self.btn_play.setIcon(draw_icon("play_f", THEME["bg"]))
+        self.btn_play.setFixedSize(34, 34)
         self.btn_play.setFocusPolicy(Qt.NoFocus)
         self.slider = ClickSlider()
         self.lbl_time = QLabel("--:-- / --:--")
@@ -641,43 +783,23 @@ class FullscreenBar(QWidget):
         lay.addWidget(self.lbl_time)
         lay.addWidget(self.lbl_vol)
         lay.addWidget(self.vol_slider)
-        self.setStyleSheet("""
-            QWidget#fsbar { background: #f3ecdd; border-top: 1px solid #e2d8c6; }
-            QLabel { color: #2b2622; }
-            QToolButton { color: #2b2622; background: #f3ecdd; border: 1px solid #e2d8c6; border-radius: 4px; padding: 6px 12px; }
-            QToolButton:hover { background: #ebe2d0; }
-            QToolButton#primary { background: #2f3237; border-color: #2f3237; color: #ffffff; }
-            QSlider::groove:horizontal { height: 4px; background: #e2d8c6; border-radius: 2px; }
-            QSlider::sub-page:horizontal { background: #2f3237; border-radius: 2px; }
-            QSlider::handle:horizontal { width: 12px; margin: -5px 0; background: #2b2622; border-radius: 6px; }
-        """)
+        self.setStyleSheet(qss("""
+            QWidget#fsbar { background: @bg; border-top: 1px solid @line; }
+            QLabel { color: @text; }
+            QToolButton { color: @text; background: @bg; border: 1px solid @line; border-radius: 4px; padding: 6px 12px; }
+            QToolButton:hover { background: @hover; }
+            QToolButton#primary { background: @text; border: none; border-radius: 17px; padding: 0; }
+            QToolButton#primary:hover { background: #ffffff; }
+            QSlider::groove:horizontal { height: 4px; background: @line; border-radius: 2px; }
+            QSlider::sub-page:horizontal { background: @text; border-radius: 2px; }
+            QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: @text; border-radius: 7px; }
+        """))
         self.btn_play.setObjectName("primary")
-        self.setWindowOpacity(0.9)
+        self.setWindowOpacity(0.94)
 
     def place_on(self, screen_geo):
         self.setGeometry(screen_geo.x(), screen_geo.y() + screen_geo.height() - self.HEIGHT,
                          screen_geo.width(), self.HEIGHT)
-
-
-class SwitchCheck(QCheckBox):
-    """랜덤 스위치: 시안처럼 둥근 토글 + 글자 (체크박스와 같은 신호·값을 쓴다)."""
-
-    def sizeHint(self):
-        return QSize(44 + self.fontMetrics().horizontalAdvance(self.text()) + 6, 22)
-
-    def paintEvent(self, ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        on = self.isChecked()
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#2f3237" if on else "#e2d8c6"))
-        p.drawRoundedRect(QRectF(0, 3, 36, 18), 9, 9)
-        p.setBrush(QColor("#ffffff") if on else QColor("#7a6f63"))
-        p.drawEllipse(QRectF(20 if on else 2, 5, 14, 14))
-        p.setPen(QColor("#2b2622" if on else "#7a6f63"))
-        p.setFont(self.font())
-        p.drawText(QRectF(44, 0, self.width() - 44, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
-        p.end()
 
 
 class TitleBar(QWidget):
@@ -689,7 +811,7 @@ class TitleBar(QWidget):
         self.win = win
         self.setObjectName("titlebar")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setFixedHeight(34)
+        self.setFixedHeight(36)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 0, 0, 0)
         lay.setSpacing(0)
@@ -711,7 +833,7 @@ class TitleBar(QWidget):
         b.setObjectName(name)
         b.setIcon(draw_icon(kind, size=14))
         b.setIconSize(QSize(14, 14))
-        b.setFixedSize(46, 34)
+        b.setFixedSize(46, 36)
         b.setToolTip(tip)
         b.setFocusPolicy(Qt.NoFocus)
         return b
@@ -739,10 +861,11 @@ class AddDialog(QDialog):
         self.setWindowTitle("재생목록에 추가")
         self.resize(680, 480)
         self.setStyleSheet((parent.styleSheet() if parent is not None else "") +
-                           "QDialog { background: #f3ecdd; } "
-                           "QListView { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; border-radius: 6px; } "
-                           "QPushButton { color: #2b2622; background: #f3ecdd; border: 1px solid #e2d8c6; border-radius: 6px; padding: 6px 14px; } "
-                           "QPushButton:default { background: #2f3237; color: #ffffff; border-color: #2f3237; font-weight: 600; } ")
+                           qss("QDialog { background: @bg; } "
+                           "QListView { background: @bg; color: @text; border: 1px solid @line; border-radius: 6px; } "
+                           "QPushButton { color: @text; background: @bg; border: 1px solid @line; border-radius: 6px; padding: 6px 14px; } "
+                           "QPushButton:default { background: @text; color: @bg; border-color: @text; } "
+                               "QListView::item { padding: 3px; } QListView::item:selected { background: @now; color: @text; }"))
         self.model = QFileSystemModel(self)
         self.model.setFilter(QDir.AllDirs | QDir.Files | QDir.NoDotAndDotDot)
         self.model.setNameFilters(["*" + e for e in sorted(VIDEO_EXTS)])
@@ -801,6 +924,51 @@ class AddDialog(QDialog):
         return paths or [self.current]
 
 
+class RenameDialog(QDialog):
+    """파일 이름 바꾸기 창. 확장자(.mp4 등)는 그대로 두고 앞부분만 고친다."""
+
+    def __init__(self, parent, path):
+        super().__init__(parent)
+        self.setWindowTitle("파일 이름 바꾸기")
+        self.setMinimumWidth(520)
+        self.folder, self.old_name = os.path.split(path)
+        stem, self.ext = os.path.splitext(self.old_name)
+        self.edit = QLineEdit(stem)
+        self.edit.selectAll()
+        self.edit.textChanged.connect(self._check)
+        ext = QLabel(self.ext)
+        ext.setObjectName("caption")
+        self.lbl_error = QLabel(" ")
+        self.lbl_error.setStyleSheet(f"color: {THEME['danger']};")
+        self.btn_ok = QPushButton("이름 바꾸기")
+        self.btn_ok.setDefault(True)
+        self.btn_ok.clicked.connect(self.accept)
+        btn_cancel = QPushButton("취소")
+        btn_cancel.clicked.connect(self.reject)
+        row = QHBoxLayout()
+        row.addWidget(self.edit, 1)
+        row.addWidget(ext)
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        bottom.addWidget(btn_cancel)
+        bottom.addWidget(self.btn_ok)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(8)
+        lay.addLayout(row)
+        lay.addWidget(self.lbl_error)
+        lay.addLayout(bottom)
+        self._check()
+
+    def new_name(self):
+        return self.edit.text().strip() + self.ext
+
+    def _check(self, *_):
+        problem = name_problem(self.folder, self.old_name, self.new_name())
+        self.lbl_error.setText(problem or " ")
+        self.btn_ok.setEnabled(not problem and self.new_name() != self.old_name)
+
+
 class MainWindow(QMainWindow):
     _EDGE = 6  # 창 가장자리에서 이만큼 안쪽이면 크기 조절
 
@@ -816,6 +984,7 @@ class MainWindow(QMainWindow):
         self.random_mode = bool(self.settings.get("random", False))
         self.audio_delays = self.settings.setdefault("audio_delay", {})  # 파일 경로 -> 소리 싱크(초), 파일마다 저장
         self.watched = set(self.settings.get("watched", []))  # 한 번이라도 재생을 시작한 파일 (재생목록에 ✔ 표시)
+        self.favorites = set(self.settings.get("favorites", []))  # 즐겨찾기한 파일 경로 (재생목록에 별 표시)
 
         self.files = []   # 폴더 내(하위 폴더 포함) 동영상 (자연 정렬)
         self.order = []   # 재생 순서 (랜덤이면 섞인 순서)
@@ -823,6 +992,8 @@ class MainWindow(QMainWindow):
         self.pos = -1
         self._now_playing_item = None  # 선택(selection)과 별개로 "현재 재생 중" 표시용
         self.lengths = {}          # 경로 -> 영상 길이(초). 켜져 있는 동안만 기억
+        self.sub_files = {}        # 경로 -> 옆에 있는 자막 파일 종류 ("SRT" 등, 없으면 "")
+        self.sub_inside = set()    # 영상 안에 자막이 들어 있는 파일
         self.undo_stack = []       # 재생목록 되돌리기용 (files, order, 현재 파일, root_folder)
         self._scrolled_for = None  # 마지막으로 이 파일 위치로 목록을 움직였음 (같은 영상이면 다시 움직이지 않는다)
         self._play_ticks = 0       # 지금 영상을 실제로 재생한 시간 (0.2초 단위)
@@ -907,16 +1078,16 @@ class MainWindow(QMainWindow):
 
         self.btn_play = QToolButton()
         self.btn_play.setObjectName("primary")
-        self.btn_play.setIcon(draw_icon("play_f", "#ffffff"))
-        self.btn_play.setFixedSize(40, 40)
+        self.btn_play.setIcon(draw_icon("play_f", THEME["bg"]))
+        self.btn_play.setFixedSize(44, 44)
         self.btn_play.setIconSize(QSize(20, 20))
         self.btn_play.setFocusPolicy(Qt.NoFocus)
         self.btn_play.setToolTip("재생/일시정지")
         self.btn_play.clicked.connect(self.toggle_pause)
         self.btn_stop = QToolButton()
-        self.btn_stop.setIcon(draw_icon("stop_f", "#2b2622"))
-        self.btn_stop.setObjectName("round")
-        self.btn_stop.setFixedSize(40, 40)
+        self.btn_stop.setIcon(draw_icon("stop", size=16))
+        self.btn_stop.setObjectName("icon")
+        self.btn_stop.setFixedSize(36, 36)
         self.btn_stop.setIconSize(QSize(16, 16))
         self.btn_stop.setFocusPolicy(Qt.NoFocus)
         self.btn_stop.setToolTip("정지")
@@ -939,7 +1110,14 @@ class MainWindow(QMainWindow):
         self.lbl_msg = QLabel("")
         self.lbl_msg.setObjectName("msg")
         self.lbl_index = QLabel("0 / 0")
-        self.chk_random = SwitchCheck("랜덤")
+        self.lbl_index.setObjectName("caption")
+        self.lbl_index.setToolTip("지금 영상 순서 / 전체")
+        self.chk_random = QToolButton()
+        self.chk_random.setText(" 랜덤")
+        self.chk_random.setCheckable(True)
+        self.chk_random.setToolTip("랜덤 재생 켜기 / 끄기 (R)")
+        self.chk_random.setObjectName("toggle")
+        icon_btn(self.chk_random, "shuffle")
         self.chk_random.setFocusPolicy(Qt.NoFocus)
         self.chk_random.toggled.connect(self._on_random_checkbox)
         self.btn_open = QToolButton()
@@ -947,57 +1125,40 @@ class MainWindow(QMainWindow):
         self.btn_open.setFocusPolicy(Qt.NoFocus)
         self.btn_open.clicked.connect(self.choose_folder)
         icon_only(self.btn_open, "folder", "폴더 열기")
-        self.btn_update = QToolButton()
-        self.btn_update.setText("업데이트 확인")
-        self.btn_update.setFocusPolicy(Qt.NoFocus)
-        self.btn_update.clicked.connect(self.on_update_clicked)
-        self.btn_update.setObjectName("outline")  # 시안: 테두리만 있는 강조 버튼
 
         row1 = QHBoxLayout()
-        row1.addWidget(self.btn_play)
-        row1.addWidget(self.btn_stop)
         row1.addWidget(self.slider, 1)
-        row1.addWidget(self.lbl_time)
-        row1.addWidget(self.lbl_vol)
-        row1.addWidget(self.vol_slider)
         row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.addWidget(self.btn_play)
+        row2.addWidget(self.btn_stop)
+        row2.addSpacing(6)
+        row2.addWidget(self.lbl_time)
+        row2.addSpacing(8)
         row2.addWidget(self.lbl_index)
         row2.addWidget(self.lbl_mode)
         self.lbl_msg.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row2.addWidget(self.lbl_msg, 1)  # 안내 글 (영상이 없을 때도 보이게)
+        row2.addWidget(self.lbl_vol)
+        row2.addWidget(self.vol_slider)
+        row2.addSpacing(10)
         row2.addWidget(self.chk_random)
         self.btn_sub = QToolButton()
-        self.btn_sub.setText("자막")
-        self.btn_sub.setObjectName("outline")
+        self.btn_sub.setText(" 자막")
+        self.btn_sub.setObjectName("toggle")
         self.btn_sub.setFocusPolicy(Qt.NoFocus)
         self.btn_sub.setToolTip("영상에 들어 있는 자막 고르기 / 자막 파일 불러오기 (J = 자막 바꾸기)")
         self.btn_sub.clicked.connect(self._show_sub_menu)
+        icon_btn(self.btn_sub, "captions")
         row2.addWidget(self.btn_sub)
-        self.cmb_hwdec = QComboBox()
-        self.cmb_hwdec.setFocusPolicy(Qt.NoFocus)
-        self.cmb_hwdec.setToolTip("하드웨어 디코딩 (느리면 Direct3D 11 이나 끔을 시험)")
-        for label, val in HWDEC_CHOICES:
-            self.cmb_hwdec.addItem(label, val)
-        self.cmb_hwdec.setCurrentIndex(max(0, [v for _, v in HWDEC_CHOICES].index(self.settings.get("hwdec", "auto-safe"))
-                                       if self.settings.get("hwdec", "auto-safe") in [v for _, v in HWDEC_CHOICES] else 0))
-        self.cmb_hwdec.currentIndexChanged.connect(self._on_hwdec_changed)
-        cap_hw = QLabel("디코딩")
-        cap_hw.setObjectName("caption")
-        row2.addWidget(cap_hw)
-        row2.addWidget(self.cmb_hwdec)
-        self.cmb_cache = QComboBox()
-        self.cmb_cache.setFocusPolicy(Qt.NoFocus)
-        self.cmb_cache.setToolTip("미리 읽기: 디스크에서 미리 가져다 두는 양. 느린 디스크에서 키우면 재생이 부드러워짐")
-        for label, mb in READAHEAD_CHOICES:
-            self.cmb_cache.addItem(label, mb)
-        cur_mb = self.settings.get("readahead_mb", 2048)
-        self.cmb_cache.setCurrentIndex(max(0, next((i for i, (_, mb) in enumerate(READAHEAD_CHOICES) if mb == cur_mb), 0)))
-        self.cmb_cache.currentIndexChanged.connect(self._on_cache_changed)
-        cap_cache = QLabel("미리 읽기")
-        cap_cache.setObjectName("caption")
-        row2.addWidget(cap_cache)
-        row2.addWidget(self.cmb_cache)
-        row2.addWidget(self.btn_update)
+        # 자주 안 바꾸는 것(디코딩·미리 읽기·업데이트)은 이 버튼 하나에 모은다
+        self.new_version = ""
+        self.btn_settings = QToolButton()
+        self.btn_settings.setText(" 새 버전")
+        self.btn_settings.setFocusPolicy(Qt.NoFocus)
+        self.btn_settings.clicked.connect(self._show_settings_menu)
+        icon_only(self.btn_settings, "settings", "설정 (디코딩 · 미리 읽기 · 업데이트)")
+        row2.addWidget(self.btn_settings)
         self.btn_panel = QToolButton()
         self.btn_panel.setFocusPolicy(Qt.NoFocus)
         self.btn_panel.clicked.connect(self.toggle_panel)
@@ -1008,8 +1169,8 @@ class MainWindow(QMainWindow):
         self.bar.setObjectName("bar")
         self.bar.setAttribute(Qt.WA_StyledBackground, True)
         bar_layout = QVBoxLayout(self.bar)
-        bar_layout.setContentsMargins(14, 10, 14, 10)
-        bar_layout.setSpacing(8)
+        bar_layout.setContentsMargins(16, 6, 16, 12)
+        bar_layout.setSpacing(4)
         bar_layout.addLayout(row1)
         bar_layout.addLayout(row2)
 
@@ -1027,6 +1188,7 @@ class MainWindow(QMainWindow):
         self.listw.itemDoubleClicked.connect(self._on_list_double_click)
         self.listw.filesDropped.connect(self.drop_to_playlist)
         self.listw.rowsMoved.connect(self.move_rows)
+        self.listw.starClicked.connect(lambda p: self._set_favorite([p], p not in self.favorites))
         self.listw.setContextMenuPolicy(Qt.CustomContextMenu)
         self.listw.customContextMenuRequested.connect(self._on_list_context_menu)
         # 긴 파일명: 가로 스크롤 없이 가운데를 줄인다 (두 줄 표시)
@@ -1050,12 +1212,13 @@ class MainWindow(QMainWindow):
         self.btn_remove = mkbtn("고른 것을 목록에서 빼기 (파일은 그대로)", self.remove_selected_from_playlist, "minus")
         self.btn_save_list = mkbtn("목록 저장", self.save_playlist, "save")
         self.btn_load_list = mkbtn("목록 열기", self.load_playlist, "open")
-        self.lbl_list_count = QLabel("재생목록 · 0개")
+        self.lbl_list_count = QLabel("<b>재생목록</b>")
         self.lbl_list_count.setObjectName("listhead")
 
         # 한 줄: 재생목록 개수 + 아이콘 버튼 (추가, 폴더 열기, 제거, 목록 저장, 목록 열기)
         list_tools = QHBoxLayout()
-        list_tools.setSpacing(4)
+        list_tools.setSpacing(0)
+        list_tools.setContentsMargins(20, 0, 14, 0)
         list_tools.addWidget(self.lbl_list_count)
         list_tools.addStretch(1)
         list_tools.addWidget(self.btn_add)
@@ -1069,36 +1232,38 @@ class MainWindow(QMainWindow):
         self.search.setPlaceholderText("이름으로 찾기 (Ctrl+F)")
         self.search.setClearButtonEnabled(True)
         self.search.setFocusPolicy(Qt.ClickFocus)
+        self.search.addAction(draw_icon("search", THEME["muted"]), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(self._apply_filter)
         self.btn_sort = QToolButton()
         self.btn_sort.setFocusPolicy(Qt.NoFocus)
         self.btn_sort.clicked.connect(self._show_sort_menu)
         icon_only(self.btn_sort, "sort", "정렬")
         find_row = QHBoxLayout()
-        find_row.setSpacing(4)
+        find_row.setSpacing(6)
+        find_row.setContentsMargins(20, 0, 14, 0)
         find_row.addWidget(self.search, 1)
         find_row.addWidget(self.btn_sort)
 
         self.right_panel = QWidget()
-        self.right_panel.setMinimumWidth(270)
+        self.right_panel.setMinimumWidth(300)
         self.right_panel.setObjectName("side")
         self.right_panel.setAttribute(Qt.WA_StyledBackground, True)
         right_layout = QVBoxLayout(self.right_panel)
-        right_layout.setContentsMargins(10, 10, 10, 10)
+        right_layout.setContentsMargins(0, 10, 0, 0)
         right_layout.setSpacing(8)
         right_layout.addLayout(list_tools)
         right_layout.addLayout(find_row)
         right_layout.addWidget(self.listw, 1)
 
         self.splitter = QSplitter(Qt.Horizontal)
-        self.splitter.setHandleWidth(6)  # 바탕색과 같아 선은 안 보이고, 마우스를 올리면 진해진다 (끌어서 목록 폭 조절)
+        self.splitter.setHandleWidth(4)  # 바탕색과 같아 선은 안 보이고, 마우스를 올리면 진해진다 (끌어서 목록 폭 조절)
         self.splitter.addWidget(left)
         self.splitter.addWidget(self.right_panel)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 0)
         self.splitter.setCollapsible(0, False)
         self.splitter.setCollapsible(1, False)
-        self.splitter.setSizes([980, 300])
+        self.splitter.setSizes([930, 350])
         self.splitter.splitterMoved.connect(self._on_panel_resized)
         self.titlebar = TitleBar(self)
         body = QWidget()
@@ -1109,52 +1274,54 @@ class MainWindow(QMainWindow):
         body_lay.addWidget(self.splitter, 1)
         self.setCentralWidget(body)
 
-        self.setStyleSheet("""
-            /* 색 토큰 (시안 기준): 배경 #f3ecdd · 패널 #f3ecdd · 면 #f3ecdd · 선 #e2d8c6 · 글자 #2b2622 · 흐린 글자 #7a6f63 · 강조 #2f3237 */
-            QMainWindow, QSplitter { background: #f3ecdd; }
-            QWidget#bar { background: #f3ecdd; border-top: 1px solid #e2d8c6; }
-            QWidget#titlestrip { background: #f3ecdd; }
-            QLabel#title { color: #2b2622; font-size: 13px; font-weight: 600; }
-            QLabel, QCheckBox { color: #2b2622; background: transparent; }
-            QLabel#time { color: #7a6f63; }
-            QLabel#listhead { color: #7a6f63; font-size: 12px; padding: 0 2px; }
-            QLabel#caption { color: #7a6f63; }
-            QLabel#hint { color: #7a6f63; font-size: 11px; padding: 10px 12px; border-top: 1px solid #e2d8c6; }
-            QLabel#mode { color: #8a5a00; padding: 0 8px; }
-            QLabel#msg { color: #2f3237; padding: 0 8px; }
-            QToolTip { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; padding: 4px; }
-            QMessageBox { background: #f2f2f2; }
-            QMessageBox QLabel { color: #000000; }
-            QMessageBox QPushButton { color: #000000; background: #e4e4e4; border: 1px solid #9a9a9a; padding: 4px 14px; min-width: 64px; }
-            QListWidget { background: #f3ecdd; color: #7a6f63; border: none; outline: 0; }
-            QLineEdit { background: #fbf7ee; color: #2b2622; border: 1px solid #e2d8c6; border-radius: 6px; padding: 5px 8px; selection-background-color: #2f3237; }
-            QLineEdit:focus { border-color: #2f3237; }
-            QScrollBar:vertical { background: #f3ecdd; width: 12px; margin: 0; }
-            QScrollBar::handle:vertical { background: #cfc4b0; min-height: 24px; border-radius: 6px; }
-            QScrollBar::handle:vertical:hover { background: #a89d8c; }
+        self.setStyleSheet(qss("""
+            QMainWindow, QSplitter, QWidget#bar, QWidget#leftpane, QWidget#side, QWidget#titlebar { background: @bg; }
+            QSplitter::handle { background: @bg; }
+            QSplitter::handle:hover { background: @edge; }
+            QLabel { color: @text; background: transparent; }
+            QLabel#wintitle { color: @muted; font-size: 12px; padding-left: 4px; }
+            QLabel#title { font-size: 13px; font-weight: 600; }
+            QLabel#listhead { font-size: 12pt; }
+            QLabel#caption { color: @muted; }
+            QLabel#mode { color: @brass; padding: 0 8px; }
+            QLabel#msg { color: @text; padding: 0 8px; }
+            QToolTip { background: @field; color: @text; border: 1px solid @edge; padding: 4px; }
+            QDialog { background: @bg; }
+            QDialog QPushButton { color: @text; background: @field; border: 1px solid @edge; border-radius: 4px; padding: 6px 16px; min-width: 64px; }
+            QDialog QPushButton:hover { background: @now; }
+            QDialog QPushButton:default { background: @text; color: @bg; border-color: @text; font-weight: 600; }
+            QDialog QPushButton:default:hover { background: #ffffff; }
+            QDialog QPushButton:disabled, QDialog QPushButton:default:disabled { background: @field; color: @edge; border-color: @line; }
+            QListWidget { background: @bg; border: none; outline: 0; }
+            QLineEdit { background: @field; color: @text; border: 1px solid @field; border-radius: 6px; padding: 5px 6px; selection-background-color: @brass; selection-color: @bg; }
+            QLineEdit:focus { border-color: @brass; }
+            QScrollBar:vertical { background: @bg; width: 10px; margin: 0; }
+            QScrollBar::handle:vertical { background: @line; min-height: 32px; border-radius: 3px; margin: 0 2px; }
+            QScrollBar::handle:vertical:hover { background: @edge; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
-            QToolButton { color: #2b2622; background: #f3ecdd; border: 1px solid #e2d8c6; border-radius: 4px; padding: 6px 12px; }
-            QToolButton:hover { background: #ebe2d0; }
-            QToolButton:pressed { background: #f3ecdd; }
-            QToolButton#primary { background: #2f3237; border-color: #2f3237; color: #ffffff; }
-            QToolButton#primary:hover { background: #454a52; }
-            QComboBox { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; border-radius: 4px; padding: 3px 8px; min-height: 18px; }
-            QComboBox:hover { border-color: #a89d8c; }
-            QComboBox QAbstractItemView { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; selection-background-color: #2f3237; }
-            QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #a89d8c; border-radius: 3px; background: #f3ecdd; }
-            QCheckBox::indicator:checked { background: #2f3237; border-color: #2f3237; }
-            QMenu { background: #f3ecdd; color: #2b2622; border: 1px solid #e2d8c6; padding: 4px; }
-            QMenu::item { padding: 6px 18px; }
-            QMenu::item:selected { background: #2f3237; color: #ffffff; }
-            QMenu::item:disabled { color: #a89d8c; background: transparent; }
-            QMenu::separator { height: 1px; background: #e2d8c6; margin: 4px 8px; }
-            QSlider::groove:horizontal { height: 4px; background: #e2d8c6; border-radius: 2px; }
-            QSlider::sub-page:horizontal { background: #2f3237; border-radius: 2px; }
-            QSlider::handle:horizontal { width: 12px; margin: -5px 0; background: #2b2622; border-radius: 6px; }
-        """)
-
-        self.setStyleSheet(self.styleSheet() + _extra_qss())
+            QToolButton { color: @text; background: transparent; border: none; border-radius: 6px; padding: 7px 10px; }
+            QToolButton:hover { background: @hover; }
+            QToolButton:pressed { background: @now; }
+            QToolButton:disabled { color: @edge; }
+            QToolButton#icon { padding: 0; }
+            QToolButton#toggle:checked { background: @now; color: @brass; }
+            QToolButton#update { color: @bg; background: @brass; font-weight: 600; }
+            QToolButton#primary { background: @text; border-radius: 22px; padding: 0; }
+            QToolButton#primary:hover { background: #ffffff; }
+            QToolButton#primary:pressed { background: @muted; }
+            QToolButton#winbtn, QToolButton#wincls { border-radius: 0; padding: 0; }
+            QToolButton#wincls:hover { background: #c42b1c; }
+            QMenu { background: @field; color: @text; border: 1px solid @edge; padding: 4px; }
+            QMenu::item { padding: 6px 24px 6px 12px; border-radius: 3px; }
+            QMenu::item:checked { color: @brass; }
+            QMenu::item:selected { background: @edge; color: #ffffff; }
+            QMenu::item:disabled { color: @muted; background: transparent; }
+            QMenu::separator { height: 1px; background: @line; margin: 4px 8px; }
+            QSlider::groove:horizontal { height: 4px; background: @line; border-radius: 2px; }
+            QSlider::sub-page:horizontal { background: @text; border-radius: 2px; }
+            QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: @text; border-radius: 7px; }
+        """))
 
     # ---------------------------------------------------------------- 설정
     def _load_settings(self):
@@ -1248,6 +1415,7 @@ class MainWindow(QMainWindow):
         self.files = files
         self.search.clear()  # 찾기 글자가 남아 새 목록이 가려지지 않게
         self._scrolled_for = None
+        self.sub_files.update(find_sub_files(files))
         self._rebuild_list()
         if not files:
             self.order, self.pos = [], -1
@@ -1304,7 +1472,10 @@ class MainWindow(QMainWindow):
 
     def _watch_icon(self, path):
         """'본 파일' 표시 - 체크 아이콘. 안 본 파일도 같은 칸을 비워 두어 글자 위치를 맞춘다."""
-        return draw_icon("check", "#a07a2c") if path in self.watched else draw_icon("none")
+        return draw_icon("check", THEME["muted"]) if path in self.watched else draw_icon("none")
+
+    def _sub_text(self, path):
+        return self.sub_files.get(path) or ("내장" if path in self.sub_inside else "")
 
     def _make_item(self, path):
         item = QListWidgetItem(os.path.basename(path))
@@ -1312,13 +1483,19 @@ class MainWindow(QMainWindow):
         item.setData(ROLE_PATH, path)
         item.setData(ROLE_FOLDER, self._folder_text(path))
         item.setData(ROLE_LENGTH, self.lengths.get(path))
+        item.setData(ROLE_FAV, path in self.favorites)
+        item.setData(ROLE_SUB, self._sub_text(path))
         item.setToolTip(path)
         return item
 
-    def _on_length_found(self, path, seconds):
+    def _on_length_found(self, path, seconds, has_sub):
         self.lengths[path] = seconds
+        if has_sub:
+            self.sub_inside.add(path)
         if path in self.files:
-            self.listw.item(self.files.index(path)).setData(ROLE_LENGTH, seconds)
+            item = self.listw.item(self.files.index(path))
+            item.setData(ROLE_LENGTH, seconds)
+            item.setData(ROLE_SUB, self._sub_text(path))
 
     def _set_watched(self, paths, value):
         changed = False
@@ -1335,6 +1512,19 @@ class MainWindow(QMainWindow):
             self.settings["watched"] = sorted(self.watched)
             self._save_settings()
 
+    def _set_favorite(self, paths, value):
+        """즐겨찾기(별) 켜기·끄기. 파일 경로로 기억하므로 목록에서 뺐다 다시 넣어도 남는다."""
+        if value:
+            self.favorites.update(paths)
+        else:
+            self.favorites.difference_update(paths)
+        targets = set(paths)
+        for i, p in enumerate(self.files):
+            if p in targets:
+                self.listw.item(i).setData(ROLE_FAV, value)
+        self.settings["favorites"] = sorted(self.favorites)
+        self._save_settings()
+
     def _mark_now_playing(self, item):
         """재생 중 표시 - Qt 의 선택(selection)과 분리해서, 고른 것과 재생 중인 것이 섞이지 않게 한다."""
         if self._now_playing_item is not None:
@@ -1342,6 +1532,7 @@ class MainWindow(QMainWindow):
         self._now_playing_item = item
         if item is not None:
             item.setData(ROLE_PLAYING, True)
+        self.listw.set_now(self.listw.row(item) if item is not None else -1)
 
     # ---------------------------------------------------------------- 재생목록: 찾기 · 정렬 · 순서 · 되돌리기 · 폭
     def _apply_filter(self, *_):
@@ -1362,7 +1553,8 @@ class MainWindow(QMainWindow):
         n = len(self.files)
         if shown is None:
             shown = sum(not self.listw.isRowHidden(i) for i in range(self.listw.count()))
-        self.lbl_list_count.setText(f"재생목록 · {n}개" if shown == n else f"재생목록 · {shown}/{n}개")
+        count = f"{n}개" if shown == n else f"{shown}/{n}개"
+        self.lbl_list_count.setText(f"<b>재생목록</b> <span style='color:{THEME['muted']}; font-size:9.5pt'>&nbsp;{count}</span>")
 
     def _show_sort_menu(self):
         def stat(p, attr):
@@ -1371,6 +1563,8 @@ class MainWindow(QMainWindow):
             except OSError:
                 return 0
         options = [
+            ("즐겨찾기 먼저", lambda p: p not in self.favorites, False),  # 별끼리·나머지끼리는 지금 순서 그대로
+            None,
             ("이름순", lambda p: natural_key(os.path.basename(p)), False),
             ("폴더별 이름순", natural_key, False),
             None,
@@ -1526,23 +1720,48 @@ class MainWindow(QMainWindow):
         self._update_mode_label()
         self.flash("랜덤 재생 ON" if self.random_mode else "랜덤 재생 OFF")
 
-    def _on_cache_changed(self, _index):
-        """미리 읽기 양 변경: 바로 적용하고 설정(readahead_mb)에 저장."""
-        mb = self.cmb_cache.currentData()
-        self.settings["readahead_mb"] = mb
-        if hasattr(self, "player"):
-            self.player["demuxer-max-bytes"] = f"{mb}MiB"
-        self.volume_save_timer.start()
-        self.flash(f"미리 읽기: {self.cmb_cache.currentText()}")
+    @staticmethod
+    def _choice_label(choices, value):
+        return next((label for label, v in choices if v == value), str(value))
 
-    def _on_hwdec_changed(self, _index):
-        """하드웨어 디코딩 방식 변경: 바로 적용하고 설정에 저장 (다음에 켤 때도 같은 방식)."""
-        val = self.cmb_hwdec.currentData()
-        self.settings["hwdec"] = val
-        if hasattr(self, "player"):
-            self.player.hwdec = val
+    def _show_settings_menu(self):
+        """설정 버튼: 디코딩 방식 / 미리 읽기 양 / 업데이트."""
+        menu = QMenu(self)
+        picks = {}
+        for title, choices, cur, slot in (
+                ("디코딩 (영상이 끊기면 바꿔 보세요)", HWDEC_CHOICES, self.settings.get("hwdec", "auto-safe"), self._set_hwdec),
+                ("미리 읽기 (느린 디스크는 크게)", READAHEAD_CHOICES, self.settings.get("readahead_mb", 2048), self._set_readahead)):
+            menu.addAction(title).setEnabled(False)
+            group = QActionGroup(menu)
+            for label, value in choices:
+                act = menu.addAction(label)
+                act.setCheckable(True)
+                act.setChecked(value == cur)
+                group.addAction(act)
+                picks[act] = (slot, value)
+            menu.addSeparator()
+        act_update = menu.addAction(f"새 버전 v{self.new_version} 업데이트" if self.new_version else "업데이트 확인")
+        size = menu.sizeHint()
+        chosen = menu.exec(self.btn_settings.mapToGlobal(QPoint(self.btn_settings.width() - size.width(), -size.height() - 4)))
+        if chosen is act_update:
+            self.on_update_clicked()
+        elif chosen in picks:
+            slot, value = picks[chosen]
+            slot(value)
+
+    def _set_readahead(self, mb):
+        """미리 읽기 양 변경: 바로 적용하고 설정(readahead_mb)에 저장."""
+        self.settings["readahead_mb"] = mb
+        self.player["demuxer-max-bytes"] = f"{mb}MiB"
         self.volume_save_timer.start()
-        self.flash(f"디코딩: {self.cmb_hwdec.currentText()}")
+        self.flash(f"미리 읽기: {self._choice_label(READAHEAD_CHOICES, mb)}")
+
+    def _set_hwdec(self, val):
+        """하드웨어 디코딩 방식 변경: 바로 적용하고 설정에 저장 (다음에 켤 때도 같은 방식)."""
+        self.settings["hwdec"] = val
+        self.player.hwdec = val
+        self.volume_save_timer.start()
+        self.flash(f"디코딩: {self._choice_label(HWDEC_CHOICES, val)}")
 
     def _on_random_checkbox(self, _checked):
         self.toggle_random()
@@ -1591,6 +1810,7 @@ class MainWindow(QMainWindow):
         new_paths.sort(key=natural_key)
         self._push_undo()
         self.files.extend(new_paths)
+        self.sub_files.update(find_sub_files(new_paths))
         for p in new_paths:
             self.listw.addItem(self._make_item(p))
         if self.random_mode:
@@ -1629,10 +1849,19 @@ class MainWindow(QMainWindow):
         head = "" if len(paths) == 1 else f"고른 {len(paths)}개 "
         menu = QMenu(self)
         act_play = menu.addAction("재생") if len(paths) == 1 else None
+        act_rename = menu.addAction("파일 이름 바꾸기...") if len(paths) == 1 else None
         if act_play:
             menu.addSeparator()
+        act_copy = menu.addAction(head + "파일 복사\tCtrl+C")
+        act_cut = menu.addAction(head + "파일 잘라내기\tCtrl+X")
+        menu.addSeparator()
         act_remove = menu.addAction(head + "목록에서 빼기 (파일은 그대로)")
         act_trash = menu.addAction(head + "파일 삭제 (휴지통)")
+        menu.addSeparator()
+        act_fav = menu.addAction(head + "즐겨찾기 (별 표시)")
+        act_unfav = menu.addAction(head + "즐겨찾기 해제")
+        act_fav.setEnabled(any(p not in self.favorites for p in paths))
+        act_unfav.setEnabled(any(p in self.favorites for p in paths))
         menu.addSeparator()
         act_seen = menu.addAction(head + "'본 파일' 표시")
         act_unseen = menu.addAction(head + "'본 파일' 표시 지우기")
@@ -1646,10 +1875,18 @@ class MainWindow(QMainWindow):
             if paths[0] in self.order:
                 self.pos = self.order.index(paths[0])
                 self.play_current()
+        elif chosen is act_rename:
+            self.rename_file(paths[0])
+        elif chosen is act_copy:
+            self.copy_files(paths)
+        elif chosen is act_cut:
+            self.cut_files(paths)
         elif chosen is act_remove:
             self.remove_paths(paths)
         elif chosen is act_trash:
             self.trash_selected(paths)
+        elif chosen in (act_fav, act_unfav):
+            self._set_favorite(paths, chosen is act_fav)
         elif chosen is act_seen:
             self._set_watched(paths, True)
         elif chosen is act_unseen:
@@ -1658,23 +1895,142 @@ class MainWindow(QMainWindow):
             self._set_watched(list(self.files), False)
 
     def copy_selected_to_clipboard(self):
-        """Ctrl+C - 선택한 항목의 파일 경로를 클립보드에 복사."""
-        paths = self._selected_paths()
-        if not paths:
-            self.flash("선택된 항목이 없습니다")
-            return
-        QApplication.clipboard().setText("\n".join(paths))
-        self.flash(f"{len(paths)}개 경로 복사됨")
+        """Ctrl+C - 고른 파일을 복사."""
+        self.copy_files(self._selected_paths())
 
     def cut_selected_from_playlist(self):
-        """Ctrl+X - 경로를 클립보드에 복사하고 재생목록에서 뺌 (디스크 파일은 안 지움)."""
-        paths = self._selected_paths()
+        """Ctrl+X - 고른 파일을 잘라내기."""
+        self.cut_files(self._selected_paths())
+
+    @staticmethod
+    def _files_to_clipboard(paths, move):
+        """탐색기에 붙여넣으면 파일이, 메모장 같은 곳에 붙여넣으면 경로 글자가 들어가게 담는다."""
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+        mime.setText("\n".join(paths))
+        # 탐색기가 보는 표시: 2 = 옮기기(잘라내기), 5 = 복사
+        mime.setData('application/x-qt-windows-mime;value="Preferred DropEffect"', bytes([2 if move else 5, 0, 0, 0]))
+        QApplication.clipboard().setMimeData(mime)
+
+    def copy_files(self, paths):
+        """파일 복사. 읽기만 하므로 재생 중인 영상도 끊지 않는다."""
+        paths = [p for p in paths if os.path.isfile(p)]
         if not paths:
-            self.flash("선택된 항목이 없습니다")
+            self.flash("복사할 파일을 목록에서 먼저 고르세요")
             return
-        QApplication.clipboard().setText("\n".join(paths))
-        self.remove_selected_from_playlist()
-        self.flash(f"{len(paths)}개 잘라냄")
+        self._files_to_clipboard(paths, move=False)
+        what = os.path.basename(paths[0]) if len(paths) == 1 else f"{len(paths)}개"
+        self.flash(f"파일 복사됨 (원하는 폴더에 붙여넣기): {what}")
+
+    def cut_files(self, paths):
+        """파일 잘라내기. 붙여넣을 때 옮겨질 수 있게 목록에서 빼고, 재생 중이면 다음 영상으로 넘어간다.
+        붙여넣기 전까지 파일은 원래 자리에 있다 (Ctrl+Z 로 목록에 되돌릴 수 있음)."""
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            self.flash("잘라낼 파일을 목록에서 먼저 고르세요")
+            return
+        self._files_to_clipboard(paths, move=True)
+        self._push_undo()
+        self._take_from_list(paths)
+        what = os.path.basename(paths[0]) if len(paths) == 1 else f"{len(paths)}개"
+        self.flash(f"잘라냄 (원하는 폴더에 붙여넣으면 옮겨짐): {what}")
+
+    def rename_file(self, path):
+        """우클릭 메뉴 - 디스크의 파일 이름을 바꾼다. 재생 중이면 잠깐 멈췄다가 보던 위치에서 이어 재생한다."""
+        dlg = RenameDialog(self, path)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self._rename_to(path, os.path.join(dlg.folder, dlg.new_name()))
+
+    def _rename_to(self, path, new):
+        resume = None
+        if path == self.current and self._is_playing():
+            sid = self._mpv_get("sid")
+            inside = any(t.get("id") == sid and not t.get("external") for t in self._sub_tracks())
+            resume = (self._mpv_get("time_pos") or 0, bool(self._mpv_get("pause")), sid if inside else None)
+            self.player.command("stop")
+        subs = matching_subs(path)
+        error = self._rename_retry(path, new)
+        lost = 0
+        if error is None:
+            old_len, new_stem = len(os.path.splitext(os.path.basename(path))[0]), os.path.splitext(new)[0]
+            for n in subs:  # 딸린 자막도 같은 이름으로 (안 그러면 자막이 안 붙는다)
+                try:
+                    os.rename(os.path.join(os.path.dirname(path), n), new_stem + n[old_len:])
+                except OSError:
+                    lost += 1
+            self._replace_path(path, new)
+        if resume is not None:
+            if self.current == (new if error is None else path):
+                self._resume_at(*resume)  # 멈추는 중이어도 새로 여는 것이 뒤에 처리된다
+        if error is not None:
+            self.flash(f"이름을 바꾸지 못했습니다: {error.strerror or error}", error=True)
+        elif lost:
+            self.flash(f"이름을 바꿨지만 자막 {lost}개는 못 바꿨습니다", error=True)
+        else:
+            self.flash("이름 바꿈: " + os.path.basename(new) + (f" (자막 {len(subs)}개도 같이)" if subs else ""))
+
+    @staticmethod
+    def _rename_retry(path, new):
+        """재생기가 파일을 놓을 때까지 최대 3초 다시 시도한다. 성공하면 None, 아니면 오류."""
+        end = time.monotonic() + 3
+        while True:
+            try:
+                os.rename(path, new)
+                return None
+            except PermissionError as e:
+                if time.monotonic() > end:
+                    return e
+            except OSError as e:
+                return e
+            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+            time.sleep(0.03)
+
+    def _resume_at(self, seconds, paused, sid):
+        path, ticks = self.current, self._play_ticks
+        self.player["video-rotate"] = self.rotations.get(path, 0)
+        self.player.audio_delay = self.audio_delays.get(path, 0.0)
+        options = {"start": f"{seconds:.3f}"}
+        if sid:
+            options["sid"] = str(sid)
+        self.player.pause = paused
+        self.player.loadfile(path, **options)
+        self._play_ticks = ticks
+        self._update_labels()
+
+    def _replace_path(self, old, new):
+        """이름이 바뀐 파일의 기록(별·본 파일·회전·소리 싱크·순서·되돌리기)을 새 이름으로 옮긴다."""
+        def swap(paths):
+            return [new if p == old else p for p in paths]
+
+        for table in (self.rotations, self.audio_delays, self.lengths):
+            table.pop(new, None)
+            if old in table:
+                table[new] = table.pop(old)
+        for group in (self.watched, self.favorites, self.sub_inside):
+            group.discard(new)
+            if old in group:
+                group.discard(old)
+                group.add(new)
+        self.settings["watched"] = sorted(self.watched)
+        self.settings["favorites"] = sorted(self.favorites)
+        self.files, self.order = swap(self.files), swap(self.order)
+        self.undo_stack = [(swap(f), swap(o), new if c == old else c, root) for f, o, c, root in self.undo_stack]
+        if self._scrolled_for == old:
+            self._scrolled_for = new
+        self.sub_files.pop(old, None)
+        self.sub_files.update(find_sub_files([new]))
+        if new in self.files:
+            item = self.listw.item(self.files.index(new))
+            item.setText(os.path.basename(new))
+            item.setData(ROLE_PATH, new)
+            item.setData(ROLE_SUB, self._sub_text(new))
+            item.setToolTip(new)
+            if new not in self.lengths:
+                self.length_probe.request([new])
+        self._save_settings()
+        self._apply_filter()
+        self._update_labels()
 
     def remove_selected_from_playlist(self):
         """- 버튼: 고른 항목을 재생목록에서만 뺀다."""
@@ -2120,6 +2476,8 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, ev):
         et = ev.type()
+        if et == QEvent.Show and isinstance(obj, (QDialog, QMessageBox)):
+            dark_title(obj)
         if et in (QEvent.MouseMove, QEvent.MouseButtonPress) and self.windowHandle() is not None:
             edges = self._edges_at(QCursor.pos())
             if et == QEvent.MouseButtonPress and edges is not None and ev.button() == Qt.LeftButton:
@@ -2349,7 +2707,7 @@ class MainWindow(QMainWindow):
             f"영상 코덱: {vcodec}",
             f"음성 코덱: {acodec}",
             f"FPS: {fps:.2f}" if fps else "FPS: 알 수 없음",
-            f"디코딩: {self._mpv_get('hwdec_current') or '알 수 없음'} (설정: {self.cmb_hwdec.currentText()})",
+            f"디코딩: {self._mpv_get('hwdec_current') or '알 수 없음'} (설정: {self._choice_label(HWDEC_CHOICES, self.settings.get("hwdec", "auto-safe"))})",
             f"비트레이트: {fmt_br(total_br)} (전체 평균)",
             f"  영상: {fmt_br(vbr)}   음성: {fmt_br(abr)}",
         ]
@@ -2358,7 +2716,6 @@ class MainWindow(QMainWindow):
         box.setIcon(QMessageBox.NoIcon)
         box.setText("\n".join(lines))
         # Windows 다크 모드에서 기본 QMessageBox 글자가 흐릿하게(밝은 회색) 나오는 문제 방지 - 명시적으로 검정 글씨 강제
-        box.setStyleSheet("QMessageBox { background: #f2f2f2; } QLabel { color: #000000; }")
         box.exec()
 
     # ---------------------------------------------------------------- 업데이트
@@ -2378,9 +2735,14 @@ class MainWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_update_found(self, latest):
-        self.btn_update.setText(f"새 버전 v{latest} 업데이트")
-        self.btn_update.setStyleSheet("QToolButton { color: #ffffff; background: #2f3237; border-color: #2f3237; font-weight: bold; }")
-        self.flash(f"새 버전 v{latest} 이 있습니다 (오른쪽 아래 업데이트 버튼)")
+        self.new_version = latest
+        self.btn_settings.setObjectName("update")  # 설정 버튼이 '새 버전' 글자가 있는 눈에 띄는 버튼으로 바뀐다
+        self.btn_settings.setIcon(draw_icon("settings", THEME["bg"], 18))
+        self.btn_settings.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_settings.setMinimumSize(0, 32)
+        self.btn_settings.setMaximumSize(16777215, 32)
+        self.btn_settings.style().polish(self.btn_settings)
+        self.flash(f"새 버전 v{latest} 이 있습니다 (아래 '새 버전' 버튼)")
 
     def _busy(self, fn):
         """fn 을 스레드에서 실행하는 동안 화면이 멈추지 않게 이벤트를 처리하고 결과를 돌려준다."""
@@ -2410,11 +2772,11 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "JY_Player 업데이트", text)
 
     def on_update_clicked(self):
-        self.btn_update.setEnabled(False)
+        self.btn_settings.setEnabled(False)
         try:
             self._do_update()
         finally:
-            self.btn_update.setEnabled(True)
+            self.btn_settings.setEnabled(True)
 
     def _do_update(self):
         cur = jyupdate.installed_version()
@@ -2457,7 +2819,7 @@ class MainWindow(QMainWindow):
     def flash(self, msg, error=False):
         self._msg_token += 1
         token = self._msg_token
-        self.lbl_msg.setStyleSheet("color: #b42318;" if error else "")
+        self.lbl_msg.setStyleSheet(f"color: {THEME['danger']};" if error else "")
         self.lbl_msg.setText(msg)
         self._last_flash = (msg, time.monotonic())
         try:
@@ -2504,6 +2866,7 @@ class MainWindow(QMainWindow):
         self.lbl_mode.setText("  ".join(parts))
         self.chk_random.blockSignals(True)
         self.chk_random.setChecked(self.random_mode)
+        self.chk_random.setIcon(draw_icon("shuffle", THEME["brass" if self.random_mode else "text"]))
         self.chk_random.blockSignals(False)
 
     def _on_tick(self):
@@ -2514,22 +2877,23 @@ class MainWindow(QMainWindow):
             except Exception:
                 t = d = paused = None
             pct = f"  ({t / d * 100:.0f}%)" if d and t is not None else ""
-            self.lbl_time.setText(f"{fmt_time(t)} / {fmt_time(d)}{pct}")
+            self.lbl_time.setText(f"<b>{fmt_time(t)}</b> <span style='color:{THEME['muted']}'>/ {fmt_time(d)}{pct}</span>")
             self.fs_bar.lbl_time.setText(self.lbl_time.text())
             # 버튼은 "누르면 일어날 동작"을 보여줌: 재생 중엔 일시정지 아이콘, 멈춰 있으면 재생 아이콘
-            self.btn_play.setIcon(draw_icon("play_f" if (t is None or paused) else "pause_f", "#ffffff"))
+            self.btn_play.setIcon(draw_icon("play_f" if (t is None or paused) else "pause_f", THEME["bg"]))
             self.fs_bar.btn_play.setIcon(self.btn_play.icon())
             if t is not None and not paused:
                 self._play_ticks += 1
                 if self._play_ticks == WATCHED_SEC * 5:
                     self._set_watched([self.current], True)
             if d and t is not None:
+                self.listw.set_progress(min(1.0, t / d))
                 for sl in (self.slider, self.fs_bar.slider):
                     if not sl.dragging:
                         sl.setValue(int(t / d * 1000))
         else:
-            self.btn_play.setIcon(draw_icon("play_f", "#ffffff"))
-            self.fs_bar.btn_play.setIcon(draw_icon("play_f", "#ffffff"))
+            self.btn_play.setIcon(draw_icon("play_f", THEME["bg"]))
+            self.fs_bar.btn_play.setIcon(draw_icon("play_f", THEME["bg"]))
 
         # 전체화면에서 마우스가 2초간 멈추면 커서 숨김
         if self.isFullScreen():
@@ -2694,7 +3058,7 @@ class CompareWindow(QWidget):
         self.btn_play.setObjectName("primary")
         self.btn_play.setFixedSize(36, 36)
         self.btn_play.setIconSize(QSize(18, 18))
-        self.btn_play.setIcon(draw_icon("play_f", "#ffffff"))
+        self.btn_play.setIcon(draw_icon("play_f", THEME["bg"]))
         self.btn_play.setToolTip("재생 / 멈춤 (Space)")
         self.btn_play.setFocusPolicy(Qt.NoFocus)
         self.btn_play.clicked.connect(self.toggle_pause)
@@ -2737,23 +3101,24 @@ class CompareWindow(QWidget):
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
-        self.setStyleSheet("""
-            QWidget { background: #f3ecdd; color: #2b2622; }
-            QLabel#head { color: #2b2622; font-size: 12px; padding: 2px 2px; }
-            QLabel#time { color: #7a6f63; padding: 0 6px; }
-            QLabel#hint { color: #7a6f63; font-size: 11px; }
-            QToolButton { color: #2b2622; background: #f3ecdd; border: 1px solid #e2d8c6; border-radius: 4px; padding: 6px 12px; }
-            QToolButton:hover { background: #ebe2d0; }
-            QToolButton#primary { background: #2f3237; border-color: #2f3237; color: #ffffff; border-radius: 18px; padding: 0; }
-            QToolButton#primary:hover { background: #454a52; }
-            QToolButton#mode:checked { background: #2f3237; border-color: #2f3237; color: #ffffff; }
-            QSplitter::handle { background: #e2d8c6; }
-            QSplitter::handle:hover { background: #c9bba3; }
-            QSlider::groove:horizontal { height: 4px; background: #e2d8c6; border-radius: 2px; }
-            QSlider::sub-page:horizontal { background: #2f3237; border-radius: 2px; }
-            QSlider::handle:horizontal { width: 12px; margin: -5px 0; background: #2b2622; border-radius: 6px; }
-        """)
+        self.setStyleSheet(qss("""
+            QWidget { background: @bg; color: @text; }
+            QLabel#head { color: @text; font-size: 12px; padding: 2px 2px; }
+            QLabel#time { color: @muted; padding: 0 6px; }
+            QLabel#hint { color: @muted; font-size: 11px; }
+            QToolButton { color: @text; background: @bg; border: 1px solid @line; border-radius: 4px; padding: 6px 12px; }
+            QToolButton:hover { background: @hover; }
+            QToolButton#primary { background: @text; border-color: @text; color: @bg; border-radius: 18px; padding: 0; }
+            QToolButton#primary:hover { background: #ffffff; }
+            QToolButton#mode:checked { background: @text; border-color: @text; color: @bg; }
+            QSplitter::handle { background: @line; }
+            QSplitter::handle:hover { background: @edge; }
+            QSlider::groove:horizontal { height: 4px; background: @line; border-radius: 2px; }
+            QSlider::sub-page:horizontal { background: @text; border-radius: 2px; }
+            QSlider::handle:horizontal { width: 14px; margin: -5px 0; background: @text; border-radius: 7px; }
+        """))
 
+        dark_title(self)
         for pl, p in zip(self.players, self.paths):
             pl.play(p)
         self.mode_btns[0].setChecked(True)
@@ -2779,7 +3144,7 @@ class CompareWindow(QWidget):
             rate = f"{rate / 1_000_000:.1f} Mbps" if rate else ""
             sound = "  🔊" if i == self.audio_side else ""
             info = "  ·  ".join(x for x in (size, fmt, res, rate) if x)
-            h.setText(f"<b>{names[i]}</b>  {os.path.basename(p)}  <span style='color:#7a6f63'>{info}</span>{sound}")
+            h.setText(f"<b>{names[i]}</b>  {os.path.basename(p)}  <span style='color:{THEME["muted"]}'>{info}</span>{sound}")
             h.setToolTip(p)
         self.btn_audio.setText("소리: " + names[self.audio_side])
 
@@ -2798,7 +3163,7 @@ class CompareWindow(QWidget):
                 pass
         if not v:
             self._resync()
-        self.btn_play.setIcon(draw_icon("play_f" if v else "pause_f", "#ffffff"))
+        self.btn_play.setIcon(draw_icon("play_f" if v else "pause_f", THEME["bg"]))
 
     def toggle_pause(self):
         self._set_pause(not bool(self._get(0, "pause")))
@@ -3003,7 +3368,9 @@ class CompareWindow(QWidget):
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")  # 위젯 기본 모양이 OS마다 달라서, 스타일시트 색이 어디서나 같게 나오도록
-    app.setFont(QFont("Malgun Gothic", 10))
+    font = QFont("Noto Sans KR", 10)  # 윈도우 11 에 들어 있는 글꼴. 없으면 맑은 고딕
+    font.setFamilies(["Noto Sans KR", "Malgun Gothic"])
+    app.setFont(font)
     if len(sys.argv) >= 4 and sys.argv[1] == "--compare":     # jyplayer --compare 원본 결과 : 나란히 비교 창만 띄움
         cw = CompareWindow(sys.argv[2], sys.argv[3])
         cw.show()
