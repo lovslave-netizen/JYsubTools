@@ -2305,7 +2305,7 @@ class App(tk.Tk):
             pop = state["pop"] = tk.Toplevel(parent.winfo_toplevel())
             pop.overrideredirect(True)
             pop.configure(bg=THEME["slate"], padx=2, pady=2)
-            pop.transient(parent.winfo_toplevel())
+            # transient 를 걸지 않는다: overrideredirect 창에 걸면 윈도우에서 예약 창 뒤로 깔려 안 보인다
             inner = tk.Frame(pop, bg=THEME["ivory"], padx=6, pady=6)
             inner.pack()
             for v in range(count):
