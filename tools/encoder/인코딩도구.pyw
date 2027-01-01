@@ -24,6 +24,10 @@ try:
     import remote_web
 except Exception:
     remote_web = None
+try:
+    from tkinterdnd2 import TkinterDnD  # 탐색기에서 끌어다 넣기 (없으면 그 기능만 빠진다)
+except Exception:
+    TkinterDnD = None
 
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts",
              ".mts", ".flv", ".webm", ".mpg", ".mpeg", ".vob", ".3gp"}
@@ -477,6 +481,35 @@ def enc_args(enc, q, preset, ten):
             "-pix_fmt", "p010le" if ten else "nv12"]
 
 
+def clipboard_files():
+    """탐색기에서 복사(Ctrl+C)한 파일·폴더 경로 목록. 없으면 []"""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes as wt
+    u, sh = ctypes.WinDLL("user32"), ctypes.WinDLL("shell32")
+    u.OpenClipboard.argtypes = [wt.HWND]
+    u.GetClipboardData.argtypes = [wt.UINT]
+    u.GetClipboardData.restype = wt.HANDLE
+    sh.DragQueryFileW.argtypes = [wt.HANDLE, wt.UINT, wt.LPWSTR, wt.UINT]
+    sh.DragQueryFileW.restype = wt.UINT
+    if not u.OpenClipboard(None):
+        return []
+    try:
+        h = u.GetClipboardData(15)  # CF_HDROP
+        if not h:
+            return []
+        out = []
+        for i in range(sh.DragQueryFileW(h, 0xFFFFFFFF, None, 0)):
+            n = sh.DragQueryFileW(h, i, None, 0) + 1
+            buf = ctypes.create_unicode_buffer(n)
+            sh.DragQueryFileW(h, i, buf, n)
+            out.append(buf.value)
+        return out
+    finally:
+        u.CloseClipboard()
+
+
 def write_concat_list(paths, list_path):
     """ffmpeg concat demuxer 용 목록 파일을 UTF-8 로 작성한다 (작은따옴표 이스케이프 포함)."""
     with open(list_path, "w", encoding="utf-8") as f:
@@ -537,8 +570,12 @@ def build_keep_res_seg_cmd(src, dst, enc, q, preset, info, any_audio, hmax=0, te
         cmd += ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
     cmd += ["-map_metadata", "0", "-map_chapters", "-1"]
     use_ten = info.get("tenbit", False) if tenbit is None else bool(tenbit)
-    cmd += enc_args(enc, q, preset, use_ten) + [dst]
-    return cmd
+    cmd += enc_args(enc, q, preset, use_ten)
+    if not enc.endswith("av1"):
+        # 결합(-c copy) 하면 파일 머리의 해독 정보는 첫 조각 것만 남는다. 해상도가 다른 뒤 조각이
+        # 소리만 나오지 않게, 키프레임마다 그 조각의 해독 정보(VPS/SPS/PPS)를 영상 안에 넣는다
+        cmd += ["-bsf:v", "dump_extra=freq=keyframe"]
+    return cmd + [dst]
 
 
 def build_merge_cmd(items, dst, enc, q, preset, hmax=0):
@@ -667,6 +704,8 @@ class App(tk.Tk):
         self.par_target = 1        # 동시 작업 개수 (작업자 스레드가 읽음)
         self.stop_flag = False
         self.busy = False          # 스캔 중
+        self._scan_wait = []       # 스캔 중에 더 넣은 것 (지금 스캔이 끝나면 이어서)
+        self._range = None         # Shift 범위 선택 (기준 행, 끝 행, 그때 선택된 행들)
         self.encoding = False      # 인코딩 중 (이때도 파일 추가/대기 항목 삭제 가능)
         self.queue = []            # 대기열: 작업 목록 [[iid, ...], ...] (합치기는 iid 여러 개). 접근은 qlock 으로
         self.qlock = threading.Lock()
@@ -1126,6 +1165,93 @@ class App(tk.Tk):
         self.tree.bind("<Double-1>", lambda e: "break")
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
         self.tree.bind("<Button-3>", self.on_rclick)
+        for k in ("Up", "Down", "Home", "End", "Prior", "Next"):
+            self.tree.bind(f"<Shift-{k}>", lambda e, k=k: self._key_move(k, True))
+        for k in ("Home", "End"):
+            self.tree.bind(f"<{k}>", lambda e, k=k: self._key_move(k, False))
+        self.bind("<Control-KeyPress>", self._on_ctrl_key)
+        self._init_drop()
+
+    # ---- 목록: 범위 선택 · 끌어다 넣기 · 붙여넣기
+    def _extend_to(self, iid):
+        """기준 행부터 iid 까지 선택 (Shift). 바로 앞도 Shift 선택이었으면 그 기준 행을 그대로 쓴다."""
+        order = list(self.tree.get_children())
+        cur = self.tree.focus()
+        r = self._range
+        if r and r[1] == cur and r[0] in order and set(self.tree.selection()) == r[2]:
+            anchor = r[0]
+        else:
+            anchor = cur if cur in order else iid
+        a, b = sorted((order.index(anchor), order.index(iid)))
+        rows = order[a:b + 1]
+        self.tree.selection_set(rows)
+        self.tree.focus(iid)
+        self.tree.see(iid)
+        self._range = (anchor, iid, set(rows))
+
+    def _key_move(self, key, extend):
+        order = list(self.tree.get_children())
+        if not order:
+            return "break"
+        cur = self.tree.focus()
+        if cur not in order:
+            cur = order[0]
+            self.tree.focus(cur)
+        page = max(1, self.tree.winfo_height() // self.row_h - 2)
+        n = order.index(cur)
+        n = {"Up": n - 1, "Down": n + 1, "Prior": n - page, "Next": n + page, "Home": 0, "End": len(order) - 1}[key]
+        iid = order[max(0, min(len(order) - 1, n))]
+        if extend:
+            self._extend_to(iid)
+        else:
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+        return "break"
+
+    def select_all_rows(self):
+        self.tree.selection_set(self.tree.get_children())
+
+    def _on_ctrl_key(self, e):
+        # 글자 대신 키 번호로 본다 (한글 입력 상태·Caps Lock 에서도 되게)
+        if e.keycode == 0x56:  # V
+            fs = clipboard_files()
+            if fs:
+                self.add_paths(fs)
+            else:
+                self.msg.config(text="붙여넣을 파일이 없습니다 (탐색기에서 파일이나 폴더를 복사한 뒤 Ctrl+V)")
+            return "break"
+        if e.keycode == 0x41:  # A
+            self.tree.focus_set()
+            self.select_all_rows()
+            return "break"
+
+    def _init_drop(self):
+        """창 어디에나 탐색기에서 파일·폴더를 끌어다 놓을 수 있게 한다."""
+        self.drop_ready = False
+        if TkinterDnD is None:
+            return
+        try:
+            TkinterDnD._require(self)
+            self.tk.call("tkdnd::drop_target", "register", ".", ("DND_Files",))
+            self.tk.call("bind", ".", "<<Drop>>", self.register(self.on_drop) + " %D")
+            self.drop_ready = True
+        except Exception:
+            pass
+
+    def on_drop(self, data):
+        paths = list(self.tk.splitlist(data))
+        # 놓기 처리 안에서 바로 오래 걸리는 일을 하면 탐색기가 멈추므로 나중에 한다
+        self.after(10, lambda: self.add_paths(paths))
+        return "copy"
+
+    def add_paths(self, paths):
+        """끌어다 놓거나 붙여넣은 파일·폴더를 목록에 추가 (폴더는 하위 폴더까지, 영상이 아닌 파일은 뺌)."""
+        good = [p for p in paths if os.path.isdir(p) or os.path.splitext(p)[1].lower() in VIDEO_EXT]
+        if not good:
+            self.msg.config(text="넣을 수 있는 영상 파일이나 폴더가 없습니다")
+            return
+        self._scan(good, None)
 
     def _toggle_ov_panel(self):
         self.ov_open = not self.ov_open
@@ -1368,7 +1494,10 @@ class App(tk.Tk):
             self._scan(list(fs), False)
 
     def _scan(self, paths, folders):
-        if self.busy:
+        """folders: True 폴더 / False 파일 / None 섞여 있음 (끌어다 놓기)"""
+        if self.busy:  # 스캔 중에 더 넣은 것은 버리지 않고 이어서 한다
+            self._scan_wait.append((paths, folders))
+            self.msg.config(text="지금 스캔이 끝나면 이어서 추가합니다")
             return
         self.busy = True
         self._old_linked = 0
@@ -1376,19 +1505,21 @@ class App(tk.Tk):
 
         def work():
             files = []
+            roots = {}  # 파일 -> 이름을 줄여 보여 줄 기준 폴더
             for p in paths:
-                if folders:
+                if os.path.isdir(p) if folders is None else folders:
                     for root, _, names in os.walk(p):
                         for n in names:
                             if os.path.splitext(n)[1].lower() in VIDEO_EXT:
                                 files.append(os.path.join(root, n))
+                                roots[files[-1]] = p
                 else:
                     files.append(p)
             merged_found = [os.path.normpath(f) for f in sorted(files)
                             if os.path.basename(f).startswith(PREFIX + "합침_")]
             known = {it["path"] for it in self.items.values()}
             # 결과 파일(h265_ 접두사)은 원본 행에 연결되므로 목록에서 뺀다
-            files = [f for f in sorted(files) if os.path.normpath(f) not in known
+            files = [f for f in sorted(set(files)) if os.path.normpath(f) not in known
                      and not os.path.basename(f).startswith(PREFIX)]
             cache = load_cache()
             hits = 0
@@ -1403,7 +1534,7 @@ class App(tk.Tk):
                     if os.path.exists(dst):
                         oi, _ = cached_probe(dst, cache)
                         odur = oi["duration"] if oi else -1
-                    self.q.put(("add", os.path.normpath(f), info, paths[0] if folders else None, odur))
+                    self.q.put(("add", os.path.normpath(f), info, roots.get(f), odur))
             for mp in merged_found:  # 이전에 합쳐서 만든 결과: 원본과 짝지어 감소율/원본 삭제에 쓸 수 있게
                 info, hit = cached_probe(mp, cache)
                 if info:
@@ -1454,8 +1585,19 @@ class App(tk.Tk):
         if self.tree.identify_region(e.x, e.y) != "cell":
             return
         col = self.tree.identify_column(e.x)
+        iid = self.tree.identify_row(e.y)
+        if iid and e.state & 0x0001:  # Shift+클릭: 어느 칸이든 범위 선택 (체크는 안 바꿈)
+            self.tree.focus_set()
+            self._extend_to(iid)
+            return "break"
+        if e.state & 0x0004:  # Ctrl+클릭: 어느 칸이든 한 줄씩 더하기/빼기 (기본 동작)
+            return
         if col in ("#1", "#2"):
-            iid = self.tree.identify_row(e.y)
+            if iid:  # 이어서 Shift 선택이나 Delete 가 되게 이 줄을 기준으로 잡는다
+                self.tree.focus_set()
+                self.tree.focus(iid)
+                if iid not in self.tree.selection():
+                    self.tree.selection_set(iid)
             if iid and self.encoding:
                 # 인코딩 중에는 체크로 대기열에 넣고 빼는 것만 가능 (진행 중인 항목/합치기 표시는 변경 불가)
                 it = self.items[iid]
@@ -1485,14 +1627,15 @@ class App(tk.Tk):
             self.tree.selection_set(iid)
         m = tk.Menu(self, tearoff=0)
         it = self.items.get(iid) if iid else None
-        out = (it or {}).get("out") or {}
-        if out.get("path") and os.path.exists(out["path"]):        # 인코딩이 끝난 행: 원본과 결과를 따로 재생해 비교
-            m.add_command(label="원본 실행", command=lambda p=it["path"]: os.startfile(p))
-            m.add_command(label="인코딩된 것 실행", command=lambda p=out["path"]: os.startfile(p))
+        plays = self.play_entries(iid) if it else []
+        for text, p in plays:
+            m.add_command(label=text, command=lambda p=p: self.play(p))
+        if len(plays) > 1 and plays[1][0] == "인코딩된 것 실행":  # 원본과 결과를 나란히 비교
             jp = find_jyplayer()
             m.add_command(label="JYPlayer 로 나란히 비교" if jp else "JYPlayer 로 나란히 비교 (JYPlayer 가 설치돼 있지 않음)",
                           state="normal" if jp else "disabled",
-                          command=lambda a=it["path"], b=out["path"]: open_side_by_side(a, b))
+                          command=lambda a=it["path"], b=plays[1][1]: open_side_by_side(a, b))
+        if plays:
             m.add_separator()
         rm = tk.Menu(m, tearoff=0)
         cur = (it or {}).get("res_ov")
@@ -1526,6 +1669,23 @@ class App(tk.Tk):
         m.add_command(label="폴더 열기", command=self.open_folder)
         m.tk_popup(e.x_root, e.y_root)
 
+    def play_entries(self, iid):
+        """우클릭 메뉴의 실행 항목 [(글, 경로)]: 원본, 인코딩된 것, 합친 파일 (있는 것만)."""
+        it = self.items[iid]
+        res = [("원본 실행", it["path"])]
+        for key, text in (("out", "인코딩된 것 실행"), ("mout", "합친 파일 실행")):
+            p = (it.get(key) or {}).get("path")
+            if p and os.path.exists(p):
+                res.append((text, p))
+        return res
+
+    def play(self, path):
+        """윈도우에 연결된 기본 프로그램으로 연다."""
+        try:
+            os.startfile(path)
+        except OSError as e:
+            messagebox.showerror("실행", f"파일을 열 수 없습니다.\n\n{path}\n\n{e.strerror or e}")
+
     def set_res_ov(self, k):
         self.set_ov("res_ov", k)
 
@@ -1538,9 +1698,7 @@ class App(tk.Tk):
             self.refresh(iid)
 
     def check_selected(self, v):
-        for iid in self.tree.selection():
-            self.items[iid]["checked"] = v and not is_hevc(self.items[iid])
-            self.refresh(iid)
+        self._bulk_check(lambda it: v, self.tree.selection())
 
     def mark_merge(self, v):
         if self.busy or self.encoding:
@@ -1616,6 +1774,7 @@ class App(tk.Tk):
 
     def remove_selected(self):
         if self.busy:
+            self.msg.config(text="스캔이 끝난 뒤에 제거할 수 있습니다")
             return
         skipped = 0
         for iid in self.tree.selection():
@@ -1642,27 +1801,46 @@ class App(tk.Tk):
         self.pb["value"] = 0
         self.sched_summary()
 
-    def set_all(self, v):  # 전체 선택 = 말 그대로 전부 (H.265·예전에 커졌던 파일 포함. 시작할 때 따로 확인 창이 뜬다)
-        if self.encoding:
-            return
-        for iid, it in self.items.items():
-            it["checked"] = v
+    def _bulk_check(self, want, iids=None):
+        """여러 줄을 한꺼번에 체크/해제. want(it) -> 체크할지. 인코딩 중에는 대기열에도 바로 반영한다."""
+        every = iids is None
+        skip = 0
+        for iid in list(self.tree.get_children() if every else iids):
+            it = self.items[iid]
+            v = bool(want(it))
+            if self.encoding:
+                if v == it["checked"]:
+                    continue
+                # 진행 중인 것·합치기 묶음·이미 결과가 있는 것은 그대로 둔다. 전체 선택 때는 시작할 때의
+                # 확인 창을 거치지 못하므로 H.265·예전에 커졌던 파일도 넣지 않는다 (줄을 골라 체크하면 됨)
+                if (iid in self.cur_job or it.get("merge") or it.get("out") or it.get("mout")
+                        or (v and every and (is_hevc(it) or it.get("bigger")))):
+                    skip += 1
+                    continue
+                it["checked"] = v
+                if v:
+                    self._enqueue([iid])
+                else:
+                    self._dequeue(iid)
+            else:
+                it["checked"] = v
             self.refresh(iid)
+        if self.encoding:
+            with self.qlock:
+                n = sum(len(j) for j in self.queue)
+            self.msg.config(text=f"인코딩 중: 대기 {n}개로 바꿈"
+                                 + (f" (진행 중·합치기·결과 있음·H.265 등 {skip}개는 그대로)" if skip else ""))
+
+    def set_all(self, v):  # 전체 선택 = 말 그대로 전부 (H.265·예전에 커졌던 파일 포함. 시작할 때 따로 확인 창이 뜬다)
+        self._bulk_check(lambda it: v)
 
     def select_non_hevc(self):
-        if self.encoding:
-            return
-        for iid, it in self.items.items():
-            it["checked"] = it["info"]["codec"] != "hevc" and it["status"] == "" and not it.get("bigger")
-            self.refresh(iid)
+        """H.265 가 아니고 아직 결과가 없는 것만 체크 (예전에 커졌던 파일은 뺌)"""
+        self._bulk_check(lambda it: not is_hevc(it) and not it.get("out") and not it.get("mout") and not it.get("bigger"))
 
     def select_not_encoded(self):
         """아직 인코딩 결과가 없는 항목만 체크 (결과가 있는 것은 해제). H.265 도 결과가 없으면 체크"""
-        if self.encoding:
-            return
-        for iid, it in self.items.items():
-            it["checked"] = not it.get("out")
-            self.refresh(iid)
+        self._bulk_check(lambda it: not it.get("out") and not it.get("mout"))
 
     def apply_sort(self):
         """스캔이 끝나면 이름순 (다른 정렬은 열 제목을 눌러서)."""
@@ -2788,6 +2966,8 @@ class App(tk.Tk):
                         self.apply_sort()
                         self.msg.config(text=f"목록 {len(self.items)}개 (스캔 {m[1]}개)"
                                         + (f", 이전 합치기 결과 {self._old_linked}개 연결" if self._old_linked else ""))
+                    if self._scan_wait:
+                        self._scan(*self._scan_wait.pop(0))
                 elif k == "status":
                     self.items[m[1]]["status"] = m[2]
                     if not m[2].startswith(("인코딩 중", "합치는 중")):

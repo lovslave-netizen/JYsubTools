@@ -4,3 +4,4 @@ python-mpv
 Send2Trash
 PyMuPDF
 Pillow
+tkinterdnd2

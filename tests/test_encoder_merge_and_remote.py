@@ -130,6 +130,18 @@ class TestMergeModes(unittest.TestCase):
             self.assertEqual(oi_keep["codec"], "hevc")
             self.assertGreater(oi_keep["duration"], 3.5)
             self.assertLess(oi_keep["duration"], 4.5)
+            # 길이만 맞고 두 번째 조각이 소리만 나오는 일이 없게, 끝까지 화면이 풀리는지 본다
+            r = subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-i", out_keep, "-an", "-f", "null", "-"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
+            bad = [x for x in r.stderr.splitlines() if x.startswith("[hevc")]  # 시간표시 경고([null])는 뺀다
+            self.assertEqual(bad[:3], [], "합친 영상에 풀리지 않는 화면이 있음")
+            # 두 번째 조각의 가운데 픽셀이 실제로 maroon(빨강 계열)인지
+            px = subprocess.run([ffmpeg, "-v", "error", "-ss", "3", "-i", out_keep, "-an", "-frames:v", "1",
+                                 "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                                capture_output=True).stdout
+            self.assertEqual(len(px), 3)
+            self.assertGreater(px[0], 90)
+            self.assertLess(px[2], 40)
 
 
 class TestScheduleEta(unittest.TestCase):
